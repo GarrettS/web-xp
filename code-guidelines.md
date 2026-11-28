@@ -226,6 +226,10 @@ Do not search a broader part of the DOM than the task requires. When the element
 - **[Shared Key](#shared-key)** — the key is known; look up by ID, not by query.
 - **[Semantic Markup](#semantic-markup)** — let HTML and CSS own the behavior before adding JS structure or state.
 
+### Say More with Less
+
+Elements, attributes, ARIA roles, and CSS features already express structure, state, and behavior. Use classes, wrappers, or scripts only for what they do not, and remove code that duplicates what the markup already provides — redundant nodes, classes the element implies, loops a selector replaces — but only when nothing needed goes with it: a behavior, an accessible name, a distinction between cases. Keep or add code that makes a requirement explicit. See [Semantic Markup](#semantic-markup), [Selector Redundancy](#selector-redundancy), and [Extract Shared Logic](#extract-shared-logic).
+
 ### Semantic Markup
 
 If the application is manually rendering, tracking, or syncing what an HTML element, attribute, or CSS feature already provides, the synchronization layer is the bug. Pick the element, attribute, or CSS feature that owns the behavior before writing code that would reproduce it.
