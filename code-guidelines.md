@@ -226,6 +226,10 @@ Do not search a broader part of the DOM than the task requires. When the element
 - **[Shared Key](#shared-key)** — the key is known; look up by ID, not by query.
 - **[Semantic Markup](#semantic-markup)** — let HTML and CSS own the behavior before adding JS structure or state.
 
+### Say More with Less
+
+Elements, attributes, ARIA roles, and CSS features already express structure, state, and behavior. Use classes, wrappers, or scripts only for what they do not, and remove code that duplicates what the markup already provides — redundant nodes, classes the element implies, loops a selector replaces — but only when nothing needed goes with it: a behavior, an accessible name, a distinction between cases. Keep or add code that makes a requirement explicit. See [Semantic Markup](#semantic-markup), [Selector Redundancy](#selector-redundancy), and [Extract Shared Logic](#extract-shared-logic).
+
 ### Semantic Markup
 
 If the application is manually rendering, tracking, or syncing what an HTML element, attribute, or CSS feature already provides, the synchronization layer is the bug. Pick the element, attribute, or CSS feature that owns the behavior before writing code that would reproduce it.
@@ -789,7 +793,14 @@ Semantic and behavioral rules. Where these overlap with the baseline authorities
 
 #### Selector Redundancy
 
-A class or id that only restates an element (`tr.row`, `button.btn`) or its layout (`.med-row`, `#med-row`) adds nothing. Select by element and container (`.diet tr`, `.meds > button`); add one only when they can't, named from the domain.
+A class or id that repeats what the element, its attributes, or its ARIA role already says (see [Semantic Markup](#semantic-markup)) adds nothing. Drop the redundant name, or fragment of a name, and select by the markup instead.
+
+- Replace classes that restate their element or layout (`tr.row`, `button.btn`, `.med-row`) with element and container selectors (`.diet tr`, `.meds > button`).
+- Drop a name fragment that restates the element: `<section class="workout-section">` → `<section class="workout">`.
+- Replace role-restating classes with the role: `.workout-tab` → `[role="tab"]`, `.workout-panel` → `[role="tabpanel"]`.
+- Let a semantic element remove the class: `<dl>`/`<dt>`/`<dd>` make `.row` and `.label` unnecessary; `<h5>` makes `.workout-section-name` unnecessary — select `.workout > h5`.
+
+Use element, container, attribute, and role selectors first; add a domain-named class only when none can identify the element. In JavaScript, address elements by role, key, or position — not by a class that exists only to select them. See [Shared Key](#shared-key) and [Active Object](#active-object).
 
 ### JavaScript
 
