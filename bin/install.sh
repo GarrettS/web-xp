@@ -239,6 +239,45 @@ register_touch_hook() {
 
 register_touch_hook
 
+# --- PreToolUse hook: block edits in a worktree whose task has shipped ---
+# When a worktree's branch is already merged into the default branch and the
+# default branch has moved past it, the task shipped and the worktree should have
+# been removed; editing there is new work on a finished worktree. The gate blocks
+# that edit. Same matcher as the touch hook — the file-editing tools only.
+GATE_HOOK_SCRIPT="${HOME}/.web-xp/tools/worktree-finish-gate.sh"
+GATE_HOOK_CMD="bash ${GATE_HOOK_SCRIPT}"
+GATE_HOOK_MATCHER="Edit|Write|MultiEdit|NotebookEdit"
+
+register_gate_hook() {
+  local settings="$CLAUDE_SETTINGS" cmd="$GATE_HOOK_CMD" matcher="$GATE_HOOK_MATCHER" tmp
+  if [ ! -f "$GATE_HOOK_SCRIPT" ]; then
+    echo "note: ${GATE_HOOK_SCRIPT} not found — skipping PreToolUse hook registration (clone Web XP to ~/.web-xp)."
+    return 0
+  fi
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "note: jq not found — add the worktree PreToolUse hook to ${settings} by hand."
+    return 0
+  fi
+  mkdir -p "$(dirname "$settings")"
+  [ -f "$settings" ] || printf '{}\n' > "$settings"
+  if jq -e --arg c "$cmd" '[.hooks.PreToolUse[]?.hooks[]?.command] | index($c) != null' "$settings" >/dev/null 2>&1; then
+    echo "Worktree-finish PreToolUse hook already registered in ${settings}"
+    return 0
+  fi
+  tmp="$(mktemp)"
+  if jq --arg c "$cmd" --arg m "$matcher" '.hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{matcher: $m, hooks: [{type: "command", command: $c}]}])' "$settings" > "$tmp"; then
+    cp "$settings" "${settings}.web-xp-backup"
+    mv "$tmp" "$settings"
+    echo "Registered the Web XP worktree-finish PreToolUse hook in ${settings} (backup: ${settings}.web-xp-backup)"
+  else
+    rm -f "$tmp"
+    echo "warning: could not register the worktree PreToolUse hook in ${settings}; add it by hand." >&2
+  fi
+  return 0
+}
+
+register_gate_hook
+
 # Report whether the loop can actually run, so a fresh install is not a mystery.
 if command -v codex >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
   echo "Review Workflow Loop: active (codex and jq found)."
