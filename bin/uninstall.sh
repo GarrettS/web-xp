@@ -154,6 +154,30 @@ unregister_touch_hook() {
 
 unregister_touch_hook
 
+# Remove the PreToolUse worktree-finish gate too.
+GATE_HOOK_CMD="bash ${HOME}/.web-xp/tools/worktree-finish-gate.sh"
+
+unregister_gate_hook() {
+  local settings="$CLAUDE_SETTINGS" cmd="$GATE_HOOK_CMD" tmp
+  command -v jq >/dev/null 2>&1 || return 0
+  [ -f "$settings" ] || return 0
+  tmp="$(mktemp)"
+  if jq --arg c "$cmd" '
+      if (.hooks.PreToolUse | type) == "array" then
+        .hooks.PreToolUse |= ( map(.hooks |= map(select(.command != $c))) | map(select((.hooks | length) > 0)) )
+        | (if (.hooks.PreToolUse | length) == 0 then del(.hooks.PreToolUse) else . end)
+        | (if (.hooks | length) == 0 then del(.hooks) else . end)
+      else . end
+    ' "$settings" > "$tmp"; then
+    mv "$tmp" "$settings"
+  else
+    rm -f "$tmp"
+  fi
+  return 0
+}
+
+unregister_gate_hook
+
 rm -rf "$WEB_XP_DIR"
 
 echo "Web XP was removed from this machine."
