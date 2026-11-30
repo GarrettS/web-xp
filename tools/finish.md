@@ -30,20 +30,23 @@ if the default branch cannot fast-forward to the task branch (they diverged —
 rebase the task branch onto the default branch, then re-run). Closing the task's
 issue is project-specific and stays out of the command.
 
-## The gate — block editing a finished worktree
+## The gate — block editing the default branch or a finished worktree
 
 `worktree-finish-gate.sh` is a Claude Code PreToolUse hook on the file-editing
-tools (`Edit|Write|MultiEdit|NotebookEdit`). It blocks an edit when the worktree's
-branch is **already contained in the default branch** and the default branch has
-**moved past it** — the task shipped and the worktree should have been removed, so
-the edit is new work on a finished worktree. It tells the agent to run `finish.sh`
-and start the new task in a fresh worktree.
+tools (`Edit|Write|MultiEdit|NotebookEdit`). It blocks an edit in two cases. First,
+an edit **on the default branch itself** — the default branch only takes finished
+work, so new work belongs on a task branch in its own worktree. Second, an edit in a
+worktree whose branch is **already contained in the default branch** while the
+default branch has **moved past it** — the task shipped and the worktree should have
+been removed, so the edit is new work on a finished worktree. Either way it tells the
+agent to start the task in a fresh worktree, and for the finished-worktree case to
+run `finish.sh` first.
 
-It does not block an in-progress branch (it has commits the default branch lacks),
-a fresh branch at the default branch's tip (the default is not ahead of it), or
-edits on the default branch itself. On any uncertainty — a non-git path, a detached
-HEAD, a missing default branch — it allows the edit (fail-safe). The block is a
-PreToolUse exit code `2` with the reason on stderr.
+It does not block an in-progress branch (it has commits the default branch lacks) or
+a fresh branch at the default branch's tip (the default is not ahead of it). On any
+uncertainty — a non-git path, a detached HEAD, a missing default branch — it allows
+the edit (fail-safe). The block is a PreToolUse exit code `2` with the reason on
+stderr.
 
 `install.sh` registers it in `~/.claude/settings.json` (idempotent, backing the
 file up first; it prints a manual note when `jq` is absent), and `uninstall.sh`
