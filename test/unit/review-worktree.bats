@@ -14,8 +14,9 @@ setup() {
   # `git rev-parse --show-toplevel` records.
   TMP="$(cd "$(mktemp -d)" && pwd -P)"
   STATE="$TMP/state"; mkdir -p "$STATE"
-  # A stub codex so the Stop hook's `command -v codex` gate passes. The hook is a
-  # gate and never runs codex, so an empty stub is enough.
+  # A stub codex so the Stop hook's `command -v codex` gate passes. code-loop.sh
+  # runs it; the empty stub makes the run return nothing, which the hook treats as
+  # "review did not complete" and blocks — the stop-hook tests below rely on that.
   BIN="$TMP/bin"; mkdir -p "$BIN"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/codex"; chmod +x "$BIN/codex"
   # A HOME holding the standard file the Stop hook checks for.
@@ -86,14 +87,14 @@ touch_hook() {
   echo "$output" | grep -qF "$TMP/feat"
 }
 
-@test "stop hook allows when the worktree's recorded review is clean" {
+@test "stop hook ignores on-disk review state and re-runs the review" {
   make_repo "$TMP/main"
   git -C "$TMP/main" worktree add -q -b feat "$TMP/feat"
   printf 'const b = 2;\n' >> "$TMP/feat/a.js"
   echo "$TMP/feat" > "$STATE/s1.wt"
 
-  # Record a clean review of the current change, built and hashed the same way
-  # the hook does, in the feature worktree's own git dir.
+  # Old-style "already reviewed" markers the agent could write itself. The hook no
+  # longer reads them — it runs the review every turn — so they grant no free pass.
   (
     cd "$TMP/feat"
     gd="$(git rev-parse --git-dir)"
@@ -101,6 +102,23 @@ touch_hook() {
     printf '%s\n' "$h" > "$gd/.web-xp-review-hash"
     printf '0\n' > "$gd/.web-xp-review-findings"
   )
+
+  run env HOME="$HOME_DIR" PATH="$BIN:$PATH" WEB_XP_STATE_DIR="$STATE" \
+    bash "$STOP_HOOK" <<< '{"session_id":"s1","cwd":"'"$TMP/main"'"}'
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.decision == "block"' >/dev/null
+}
+
+@test "the per-task off-switch exempts the task and lets the stop pass" {
+  make_repo "$TMP/main"
+  git -C "$TMP/main" worktree add -q -b feat "$TMP/feat"
+  printf 'const b = 2;\n' >> "$TMP/feat/a.js"
+  echo "$TMP/feat" > "$STATE/s1.wt"
+
+  # Set the off-switch with review-task.sh, run from inside the task's worktree
+  # (it keys the marker by `git rev-parse --show-toplevel`). The marker lives in
+  # the state dir, outside the worktree, so the agent cannot set its own.
+  ( cd "$TMP/feat" && env WEB_XP_STATE_DIR="$STATE" bash "$REPO_ROOT/tools/review-task.sh" off >/dev/null )
 
   run env HOME="$HOME_DIR" PATH="$BIN:$PATH" WEB_XP_STATE_DIR="$STATE" \
     bash "$STOP_HOOK" <<< '{"session_id":"s1","cwd":"'"$TMP/main"'"}'
