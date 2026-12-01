@@ -103,8 +103,11 @@ else
   remove_matches "$CLAUDE_SKILLS_GLOB"
   remove_matches "$CODEX_SKILLS_GLOB"
 fi
-# Remove the Review Workflow Loop Stop hook from Claude settings, so a deleted
-# install does not leave a hook that errors every turn. Keeps other hooks.
+# Remove the code-loop Stop hook from Claude settings, so a deleted install does
+# not leave a hook that errors every turn. Keeps other hooks; the hook's timeout
+# goes with it, since the whole hook object is removed. Per-task off-switch markers
+# live under $WEB_XP_DIR/state and go when that directory is removed below.
+echo "Removing code-loop (the Codex review gate)..."
 CLAUDE_SETTINGS="${HOME}/.claude/settings.json"
 STOP_HOOK_CMD="bash ${HOME}/.web-xp/tools/review-stop-hook.sh"
 
