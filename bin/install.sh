@@ -239,11 +239,12 @@ register_touch_hook() {
 
 register_touch_hook
 
-# --- PreToolUse hook: block edits in a worktree whose task has shipped ---
-# When a worktree's branch is already merged into the default branch and the
-# default branch has moved past it, the task shipped and the worktree should have
-# been removed; editing there is new work on a finished worktree. The gate blocks
-# that edit. Same matcher as the touch hook — the file-editing tools only.
+# --- PreToolUse hook: block edits on the default branch or in a shipped worktree ---
+# The gate blocks a file edit on the default branch (new work belongs on a task
+# branch in its own worktree), and a file edit in a worktree whose branch is already
+# merged into the default branch while the default branch has moved past it (the task
+# shipped and the worktree should have been removed). Same matcher as the touch hook
+# — the file-editing tools only.
 GATE_HOOK_SCRIPT="${HOME}/.web-xp/tools/worktree-finish-gate.sh"
 GATE_HOOK_CMD="bash ${GATE_HOOK_SCRIPT}"
 GATE_HOOK_MATCHER="Edit|Write|MultiEdit|NotebookEdit"

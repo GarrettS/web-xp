@@ -62,10 +62,11 @@ make_shipped() {
   [ "$status" -eq 0 ]
 }
 
-@test "gate allows an edit on the default branch itself" {
+@test "gate blocks an edit on the default branch itself" {
   make_main "$TMP/main"
   run gate "$TMP/main/a.txt"
-  [ "$status" -eq 0 ]
+  [ "$status" -eq 2 ]
+  echo "$output" | grep -qi "default branch"
 }
 
 @test "gate allows an edit outside any git repo" {

@@ -2,19 +2,25 @@
 #
 # worktree-finish-gate.sh — Claude Code PreToolUse hook.
 #
-# Blocks an edit in a worktree whose task has already shipped. When a worktree's
-# branch is fully contained in the default branch AND the default branch has moved
-# past it, the task merged and the worktree should have been removed — so a new
-# edit here is new work on a finished worktree. The gate stops that and says to
-# finish the worktree and start the new task in a fresh one.
+# Blocks a file edit in two cases, so new work lands on its own task branch in its
+# own worktree, never on the default branch and never on a worktree whose task has
+# shipped:
+#
+#   1. The edit is on the default branch itself. The default branch only takes
+#      finished work; new work belongs on a task branch. Make a worktree first.
+#   2. The edit is in a worktree whose branch is fully contained in the default
+#      branch AND the default branch has moved past it. The task merged and the
+#      worktree should have been removed, so a new edit here is new work on a
+#      finished worktree. Finish it, then start the new task in a fresh worktree.
 #
 # What it does NOT block: an in-progress branch (it has commits the default branch
-# lacks, so it is not contained), a fresh branch at the default branch's tip (the
-# default is not ahead of it), and edits on the default branch itself.
+# lacks, so it is not contained) and a fresh branch at the default branch's tip (the
+# default is not ahead of it).
 #
 # Fail-safe: on any missing field, non-git path, detached HEAD, or uncertainty it
-# exits 0 and allows the edit. It only ever blocks on a clear shipped-and-stale
-# branch. The block is a PreToolUse exit code 2 with the reason on stderr.
+# exits 0 and allows the edit. It only ever blocks on a clear default-branch edit or
+# a clear shipped-and-stale branch. The block is a PreToolUse exit code 2 with the
+# reason on stderr.
 #
 set -uo pipefail
 
@@ -41,10 +47,22 @@ if [ -z "$default" ]; then
   done
 fi
 [ -n "$default" ] || exit 0
-[ "$branch" != "$default" ] || exit 0
 
-# Shipped and stale: the branch is fully contained in the default branch (no
-# commits the default lacks), AND the default branch is strictly ahead of it.
+# On the default branch: new work does not belong here. Block and say how to start a
+# task worktree.
+if [ "$branch" = "$default" ]; then
+  cat >&2 <<EOF
+This is the default branch '${branch}' — do not edit here. The default branch only takes finished work; new work goes on its own branch in its own worktree.
+
+Start the task in a fresh worktree:
+  git worktree add ../<name> -b <name> ${default}
+EOF
+  exit 2
+fi
+
+# Not the default branch. Shipped and stale: the branch is fully contained in the
+# default branch (no commits the default lacks), AND the default branch is strictly
+# ahead of it.
 git -C "$dir" merge-base --is-ancestor "refs/heads/$branch" "refs/heads/$default" 2>/dev/null || exit 0
 ahead="$(git -C "$dir" rev-list --count "refs/heads/$branch..refs/heads/$default" 2>/dev/null || echo 0)"
 [ "$ahead" -gt 0 ] 2>/dev/null || exit 0
