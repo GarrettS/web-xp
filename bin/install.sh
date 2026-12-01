@@ -162,14 +162,20 @@ write_manifest
 echo "Claude skills installed to ${CLAUDE_SKILLS_DEST}"
 echo "Codex skills installed to ${CODEX_SKILLS_DEST}"
 
-# --- Review Workflow Loop Stop hook ---
-# Register the Stop hook in Claude settings so the loop is enforced. Idempotent,
-# backs the settings file up first, and only registers when the hook script is
-# actually present — so a registration can never point at a missing file and
-# error on every turn.
+# --- code-loop: the Codex review Stop hook ---
+# Register the Stop hook in Claude settings so the review runs at each turn-end.
+# The hook RUNS Codex itself and blocks until Codex comes back clean. Codex takes a
+# couple of minutes, so the registration carries a raised timeout — without it the
+# hook would be killed mid-review and never block. Idempotent: a re-install both
+# registers the hook and resets the timeout. Backs the settings file up first, and
+# only registers when the hook script is actually present, so a registration can
+# never point at a missing file and error on every turn.
+echo "Installing code-loop (the Codex review gate)..."
 CLAUDE_SETTINGS="${HOME}/.claude/settings.json"
 STOP_HOOK_SCRIPT="${HOME}/.web-xp/tools/review-stop-hook.sh"
 STOP_HOOK_CMD="bash ${STOP_HOOK_SCRIPT}"
+STOP_HOOK_TIMEOUT=600
+REVIEW_TASK_SCRIPT="${HOME}/.web-xp/tools/review-task.sh"
 
 register_stop_hook() {
   local settings="$CLAUDE_SETTINGS" cmd="$STOP_HOOK_CMD" tmp
@@ -178,23 +184,28 @@ register_stop_hook() {
     return 0
   fi
   if ! command -v jq >/dev/null 2>&1; then
-    echo "note: jq not found — add the review Stop hook to ${settings} by hand (see tools/code-loop.md)."
+    echo "note: jq not found — add the code-loop Stop hook to ${settings} by hand (see tools/code-loop.md)."
     return 0
   fi
   mkdir -p "$(dirname "$settings")"
   [ -f "$settings" ] || printf '{}\n' > "$settings"
-  if jq -e --arg c "$cmd" '[.hooks.Stop[]?.hooks[]?.command] | index($c) != null' "$settings" >/dev/null 2>&1; then
-    echo "Review Stop hook already registered in ${settings}"
-    return 0
-  fi
   tmp="$(mktemp)"
-  if jq --arg c "$cmd" '.hooks.Stop = ((.hooks.Stop // []) + [{hooks: [{type: "command", command: $c}]}])' "$settings" > "$tmp"; then
+  # Drop any existing registration of this command, then add a fresh one carrying
+  # the timeout — so re-installing both registers the hook and sets the timeout.
+  if jq --arg c "$cmd" --argjson t "$STOP_HOOK_TIMEOUT" '
+      .hooks.Stop = (((.hooks.Stop // [])
+        | map(select(([.hooks[]?.command] | index($c)) | not)))
+        + [{hooks: [{type: "command", command: $c, timeout: $t}]}])
+    ' "$settings" > "$tmp"; then
     cp "$settings" "${settings}.web-xp-backup"
     mv "$tmp" "$settings"
-    echo "Registered the Web XP review Stop hook in ${settings} (backup: ${settings}.web-xp-backup)"
+    echo "Registered the code-loop Stop hook with a ${STOP_HOOK_TIMEOUT}s timeout in ${settings} (backup: ${settings}.web-xp-backup)"
+    if [ -f "$REVIEW_TASK_SCRIPT" ]; then
+      echo "  Per-task off-switch: run 'bash ${REVIEW_TASK_SCRIPT} off' in a task's folder to skip review for that task ('on' or 'status' to re-enable or check)."
+    fi
   else
     rm -f "$tmp"
-    echo "warning: could not register the review Stop hook in ${settings}; add it by hand (see tools/code-loop.md)." >&2
+    echo "warning: could not register the code-loop Stop hook in ${settings}; add it by hand (see tools/code-loop.md)." >&2
   fi
   return 0
 }

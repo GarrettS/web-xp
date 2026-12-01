@@ -1,34 +1,42 @@
 #!/usr/bin/env bash
 #
-# review-stop-hook.sh — Claude Code Stop hook for the Web XP code-loop.
+# review-stop-hook.sh — Claude Code Stop hook for the Web XP code review.
 #
-# It is a gate, not a reviewer. When Claude tries to finish a turn, it checks
-# whether the worktree THIS session is editing has uncommitted code that Codex
-# has not cleanly reviewed. If so, it blocks and tells Claude to run the loop on
-# that worktree. It never runs Codex itself.
+# When Claude tries to finish a turn, this hook RUNS the review itself and judges
+# the fresh result. It does not ask Claude to run the review, and it does not read
+# any on-disk "already reviewed" state to decide — the agent can write those files,
+# so trusting them lets the agent skip or fake the review. The only way the turn
+# ends is a Codex run, started by this hook, that comes back with zero findings.
 #
-# Which worktree: the one this session last edited, recorded per session id by
-# the PostToolUse hook (review-touch-hook.sh). The hook reviews THAT worktree,
-# not the directory the session was launched in — so a session launched on main
-# that works in a feature worktree is reviewed on the feature worktree. Two
-# agents editing two worktrees at once each have their own record and do not
-# cross.
+# What it does, in the worktree this session is editing:
+#   1. If the worktree has no uncommitted in-scope code change, allow the stop.
+#   2. If this task is marked exempt (a per-task off-switch the maintainer sets,
+#      kept outside the worktree so the agent cannot set it), allow the stop.
+#   3. Otherwise run code-loop.sh (Codex) on the worktree, now, and wait:
+#        - completed with zero findings  -> allow the stop.
+#        - findings, or the review failed -> block, with the findings in the
+#          message, so Claude fixes them and tries again.
+#   4. A hard cap allows the stop after several blocks on one change, so a genuine
+#      failure never traps the turn forever.
 #
-# Fail-safe: on any missing field, missing record, or error it stays silent and
-# ALLOWS the stop rather than trap the turn.
+# Which worktree: the one this session last edited, recorded per session id by the
+# PostToolUse hook (review-touch-hook.sh). A session launched on main that works in
+# a feature worktree is reviewed on the feature worktree.
 #
-# Claude leaves the loop three ways: a clean Codex review of the current change;
-# the ask-user marker (a use-case finding deferred to the user); or a block cap.
+# Fail-safe: on any missing field, missing record, or setup error it stays silent
+# and ALLOWS the stop. It only ever blocks on a review it ran itself.
+#
+# Codex runs for a couple of minutes, so the Stop hook needs a raised timeout in
+# settings.json (around 600s). install.sh sets it.
 #
 set -uo pipefail
 
 # Sibling scripts, located by this script's own directory (pure bash, no external
-# `dirname`): the change-set builder (review-diff.sh) and the scope filter
-# (review-scope.sh). code-loop.sh uses the same two, so the hash here matches the
-# one it recorded and the two agree on which files are in scope.
+# `dirname`): the scope filter and the review runner. code-loop.sh uses the same
+# scope filter, so the hook and the run agree on which files are in scope.
 script_dir="$(cd "${0%/*}" 2>/dev/null && pwd)"
-diff_builder="${script_dir}/review-diff.sh"
 scope_filter="${script_dir}/review-scope.sh"
+loop="${script_dir}/code-loop.sh"
 
 # Input arrives as JSON on stdin. The session id names whose worktree record to
 # read.
@@ -44,19 +52,26 @@ state_dir="${WEB_XP_STATE_DIR:-$HOME/.web-xp/state}"
 wt="$(cat "${state_dir}/${session}.wt" 2>/dev/null || true)"
 [ -n "$wt" ] || exit 0
 
-# Enter that worktree and run every check there. A stale record (worktree
-# removed) fails this and allows the stop.
+# Enter that worktree and run every check there. A stale record (worktree removed)
+# fails this and allows the stop.
 git -C "$wt" rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
 cd "$wt" 2>/dev/null || exit 0
 
-# --- gates: stay silent (allow the stop) unless everything lines up, all checked
-# in the worktree, not the launch directory ---
+# --- gates: stay silent (allow the stop) unless everything lines up ---
 [ -f AGENTS.md ] || [ -f CLAUDE.md ] || [ -f CODEX.md ] || exit 0
 command -v codex >/dev/null 2>&1 || exit 0
 [ -f "$HOME/.web-xp/code-guidelines.md" ] || exit 0
-[ -f "$diff_builder" ] || exit 0
 [ -f "$scope_filter" ] || exit 0
+[ -f "$loop" ] || exit 0
 if [ -f prd/project.md ] && grep -iqE 'review-loop:[[:space:]]*off' prd/project.md; then exit 0; fi
+
+# Per-task off-switch (review is ON by default). The maintainer may exempt one task
+# by placing a marker in the state dir, keyed to this worktree's path. It lives
+# outside the worktree, so the agent working the task cannot create it to skip its
+# own review. Set it with:  touch "${state_dir}/<key>.noreview"  (key = the
+# worktree path with '/' replaced by '%').
+wt_key="$(printf '%s' "$wt" | tr '/' '%')"
+[ -f "${state_dir}/${wt_key}.noreview" ] && exit 0
 
 # Any in-scope app-code change in this worktree — tracked or new, test code
 # excluded by the shared scope filter? Build the list through it into a temp file
@@ -69,59 +84,57 @@ have_code=0
 rm -f "$changes_tmp" 2>/dev/null
 [ "$have_code" -eq 1 ] || exit 0
 
-# State lives in THIS worktree's git dir — the same place code-loop.sh wrote it
-# when run on this worktree — so the hook and the loop agree per worktree.
-gitdir="$(git rev-parse --git-dir 2>/dev/null || echo .git)"
-round_file="${gitdir}/.web-xp-review-round"
-hash_file="${gitdir}/.web-xp-review-hash"
-findings_file="${gitdir}/.web-xp-review-findings"
+# This worktree's own git dir (absolute, so the paths below are right from here).
+gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || exit 0
+[ -n "$gitdir" ] || exit 0
 blocks_file="${gitdir}/.web-xp-review-blocks"
-resp_file="${gitdir}/.web-xp-review-responses.md"
-ask_marker="${gitdir}/.web-xp-review-ask-user"
+out_file="${gitdir}/.web-xp-review-findings.json"
 
-clear_state() { rm -f "$round_file" "$hash_file" "$findings_file" "$blocks_file" "$resp_file" 2>/dev/null; }
-
-# Claude is deferring a finding to the user. Let it pause, once per marker.
-if [ -f "$ask_marker" ]; then rm -f "$ask_marker" 2>/dev/null; exit 0; fi
-
-# The change Codex would review right now — built exactly as code-loop.sh does
-# (git diff HEAD plus untracked new code files), via review-diff.sh, and hashed
-# the same way (raw bytes). On any build or hash error, stay silent (allow).
-current_hash="$(bash "$diff_builder" 2>/dev/null | git hash-object --no-filters --stdin 2>/dev/null)"
-cs_rc=$?
-[ "$cs_rc" -eq 0 ] && [ -n "$current_hash" ] || exit 0
-
-reviewed_hash="$(cat "$hash_file" 2>/dev/null || echo none)"
-findings="$(cat "$findings_file" 2>/dev/null || echo -1)"
-round="$(cat "$round_file" 2>/dev/null || echo 0)"
 blocks="$(cat "$blocks_file" 2>/dev/null || echo 0)"
 [ "$blocks" -ge 0 ] 2>/dev/null || blocks=0
-[ "$round" -ge 0 ] 2>/dev/null || round=0
 
-# Hard safety: never trap Claude past a few rounds.
-if [ "$blocks" -ge 6 ]; then clear_state; exit 0; fi
+# Hard safety: never trap Claude past a few review rounds on one change.
+if [ "$blocks" -ge 6 ]; then rm -f "$blocks_file" 2>/dev/null; exit 0; fi
 
-# A clean Codex review of the current change → let Claude finish.
-if [ "$reviewed_hash" = "$current_hash" ] && [ "$findings" = "0" ]; then
-  clear_state
+# Per-worktree lock, so two sessions do not run Codex on the same worktree at once.
+# macOS has no flock; use an atomic mkdir. If the lock is held, allow this stop
+# rather than trap it — the other run is already reviewing the same worktree.
+lock_dir="${gitdir}/.web-xp-review.lock"
+mkdir "$lock_dir" 2>/dev/null || exit 0
+trap 'rmdir "$lock_dir" 2>/dev/null' EXIT
+
+# Run the review on THIS worktree, now, and judge the fresh result. Codex's
+# streamed reasoning is kept out of the agent's turn (REVIEW_LOOP_VERBOSE=0); the
+# findings go to a file in the git dir that this hook reads back.
+REVIEW_LOOP_VERBOSE=0 REVIEW_LOOP_OUT="$out_file" bash "$loop" "$wt" >/dev/null 2>&1
+loop_rc=$?
+
+# A review that did not complete (non-zero exit: reviewer failed or returned
+# nothing) is NEVER treated as clean. Only a completed run with zero findings
+# lets the turn end.
+count=-1
+if [ "$loop_rc" -eq 0 ]; then
+  count="$(jq 'length' "$out_file" 2>/dev/null || echo -1)"
+fi
+
+if [ "$loop_rc" -eq 0 ] && [ "$count" = "0" ]; then
+  rm -f "$blocks_file" 2>/dev/null
   exit 0
 fi
 
-# Otherwise block, and tell Claude exactly what to do. If the block counter
-# cannot be persisted, allow the stop rather than block forever below the cap.
+# Block. Count it; if the counter cannot be saved, allow rather than block forever
+# below the cap.
 blocks=$((blocks + 1))
 echo "$blocks" > "$blocks_file" 2>/dev/null || exit 0
 
-# The loop must run on THIS worktree, so pass it explicitly.
-cmd="bash ~/.web-xp/tools/code-loop.sh \"${wt}\""
-how="Options for a finding you do not simply fix: to dispute it or ask how it is triggered, write your reasoning to ${resp_file} and re-run the loop (Codex reconsiders). For a finding whose answer depends on the use-case or product intent, do not fix or dismiss it yourself — describe how it could happen by accident, then create ${ask_marker} and stop to ask the user, and record their decision in prd/review-exclusions.md."
-
-if [ "$reviewed_hash" != "$current_hash" ]; then
-  reason="The worktree ${wt} has uncommitted changes Codex has not reviewed in their current form. Hand them to Codex now: run ${cmd}. State the round number and Codex's findings. ${how}"
-elif [ "$round" -ge 3 ]; then
-  reason="Codex has reviewed the changes in ${wt} ${round} times and still reports ${findings} finding(s). Do not present this as done. Summarize the unresolved findings and ask the user how to proceed."
+if [ "$loop_rc" -ne 0 ]; then
+  reason="Codex review of ${wt} did not complete — the reviewer failed or returned nothing (exit ${loop_rc}). The change is NOT reviewed and NOT approved. Do not present it as reviewed. Check that the codex CLI works here, then let the gate try again, or ask the user."
 else
-  reason="Codex round ${round} reported ${findings} finding(s) on the changes in ${wt} that are not yet resolved. Fix the ones you agree with and run ${cmd} again. ${how}"
+  findings_list="$(jq -r '.[] | "  - \(.file):\(.line) [\(.rule)] \(.problem)"' "$out_file" 2>/dev/null | head -40)"
+  reason="Codex reviewed ${wt} and reported ${count} finding(s). The change is NOT approved, and you cannot finish until Codex returns clean. Findings:
+${findings_list}
+
+Fix the ones you agree with, then try to finish again — the gate re-runs Codex. For a finding whose answer depends on the use-case or product intent, record the user's decision in prd/review-exclusions.md (Codex reads it on the next run). Editing the review state files does not bypass the gate; it runs Codex fresh every time."
 fi
 
 jq -n --arg r "$reason" '{decision:"block", reason:$r}'
