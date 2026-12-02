@@ -33,6 +33,7 @@ The cleanup behavior is:
 - remove the Web XP-managed block from the adapter contract file
 - delete the contract file if it only contained the managed block
 - leave content outside the managed block untouched
+- pause the Codex review loop for the project by setting `review-loop: off` in `prd/project.md` (creating it if needed), since the review Stop hook is wired in the editor settings and removing the contract block alone does not stop it
 
 ### 3. Report
 

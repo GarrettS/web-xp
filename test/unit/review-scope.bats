@@ -46,6 +46,44 @@ scope_of() {
   printf '%s\n' "$out" | grep -qxF "Mod.MJS"
 }
 
+@test "review-scope keeps a browser .js with no Node markers" {
+  cd "$TMP"
+  printf 'document.querySelector("a")\nexport const x = 1\n' > app.js
+  out="$(scope_of app.js)"
+  printf '%s\n' "$out" | grep -qxF "app.js"
+}
+
+@test "review-scope drops a Node .mjs (node: import)" {
+  cd "$TMP"
+  printf "import { readFile } from 'node:fs'\n" > script.mjs
+  [ -z "$(scope_of script.mjs)" ]
+}
+
+@test "review-scope drops a Node .js (require and module.exports)" {
+  cd "$TMP"
+  printf 'const fs = require("fs")\nmodule.exports = {}\n' > admin.js
+  [ -z "$(scope_of admin.js)" ]
+}
+
+@test "review-scope drops a Node script by its node shebang" {
+  cd "$TMP"
+  printf '#!/usr/bin/env node\nconsole.log(1)\n' > cli.mjs
+  [ -z "$(scope_of cli.mjs)" ]
+}
+
+@test "review-scope keeps a .js that only mentions process (weak signal)" {
+  cd "$TMP"
+  printf 'const p = process.env.FOO\n' > weak.js
+  out="$(scope_of weak.js)"
+  printf '%s\n' "$out" | grep -qxF "weak.js"
+}
+
+@test "review-scope keeps a deleted .mjs path (no file to read)" {
+  cd "$TMP"
+  out="$(scope_of gone.mjs)"
+  printf '%s\n' "$out" | grep -qxF "gone.mjs"
+}
+
 @test "review-diff includes app changes and excludes test and non-code files" {
   cd "$TMP"
   git init -q; git config user.email t@t; git config user.name t

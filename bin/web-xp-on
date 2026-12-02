@@ -200,10 +200,23 @@ case "$mode" in
     ;;
 esac
 
+# Resume the Codex review Stop hook if it was paused with `review-loop: off` in
+# the project overlay (web-xp-off sets that). Enabling Web XP means the review
+# loop is on, so flip a paused flag back to the default `auto`.
+resume_review_loop() {
+  local overlay="prd/project.md"
+  [ -f "$overlay" ] || return 0
+  if grep -iqE 'review-loop:[[:space:]]*off' "$overlay"; then
+    perl -i -pe 's/review-loop:\s*off\b/review-loop: auto/gi' "$overlay"
+    echo "review loop resumed (review-loop: auto in $overlay)"
+  fi
+}
+
 # Report the Review Workflow Loop status for this project after a contract write.
 if [ "$preview" -eq 0 ]; then
   case "$mode" in
     all|claude|codex)
+      resume_review_loop
       # Capability: the loop needs codex, jq, and the installed standard.
       rl_missing=""
       command -v codex >/dev/null 2>&1 || rl_missing="codex"

@@ -52,6 +52,27 @@ remove_block_or_file() {
   echo "removed managed block from $contract"
 }
 
+# Pause the Codex review Stop hook for this project too. Removing the contract
+# block does not stop that hook — it lives in the Claude settings, not the
+# contract file. The hook honors `review-loop: off` in prd/project.md (the
+# project overlay), so recording it there is what actually pauses the review.
+# web-xp-on sets it back to `auto`.
+pause_review_loop() {
+  local overlay="prd/project.md"
+  if [ -f "$overlay" ]; then
+    if grep -iqE 'review-loop:[[:space:]]*(on|off|auto)' "$overlay"; then
+      perl -i -pe 's/review-loop:\s*(?:on|off|auto)\b/review-loop: off/gi' "$overlay"
+    else
+      printf 'review-loop: off\n' >> "$overlay"
+    fi
+    echo "review loop paused (review-loop: off in $overlay)"
+  else
+    mkdir -p prd
+    printf 'review-loop: off\n' > "$overlay"
+    echo "review loop paused (created $overlay with review-loop: off)"
+  fi
+}
+
 mode="${1:-all}"
 
 case "$mode" in
@@ -72,4 +93,9 @@ case "$mode" in
     usage >&2
     exit 1
     ;;
+esac
+
+# After disabling the contract, also pause the review loop for the real modes.
+case "$mode" in
+  all|claude|codex) pause_review_loop ;;
 esac
