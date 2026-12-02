@@ -53,6 +53,8 @@ If the contract file already exists:
 
 Never modify content outside the Web XP-managed block.
 
+If the project's review loop was paused (`review-loop: off` in `prd/project.md`), set it back to `auto`, so enabling Web XP also resumes the Codex review Stop hook.
+
 ### 3. Report
 
 Summarize what was created or updated, and whether the managed block was replaced.

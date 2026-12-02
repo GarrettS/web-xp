@@ -95,6 +95,40 @@ EOF
   [ -z "$output" ]
 }
 
+@test "stop hook hands off the open findings once the round cap is reached" {
+  BIN="$TMP_HOME/bin"; mkdir -p "$BIN"
+  for t in bash cat jq git grep rm mktemp sed head; do
+    p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$BIN/$t"
+  done
+  # a mock codex so the hook clears its capability check; it is never invoked,
+  # because the cap short-circuits before the review would run.
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/codex"; chmod +x "$BIN/codex"
+  mkdir -p "$TMP_HOME/.web-xp"; : > "$TMP_HOME/.web-xp/code-guidelines.md"
+  proj="$TMP_HOME/proj"; mkdir -p "$proj"
+  (
+    cd "$proj"
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    : > CLAUDE.md
+    printf 'const a = 1;\n' > a.js
+    git -c user.email=t@t -c user.name=t add -A
+    git -c user.email=t@t -c user.name=t commit -qm base
+    printf 'const b = 2;\n' >> a.js
+  )
+  # pre-seed the counter at the cap and the last run's findings
+  echo 3 > "$proj/.git/.web-xp-review-blocks"
+  printf '[{"file":"a.js","line":2,"rule":"X","problem":"bad"}]' > "$proj/.git/.web-xp-review-findings.json"
+  state="$TMP_HOME/state"; mkdir -p "$state"
+  echo "$proj" > "$state/s1.wt"
+  run env -i HOME="$TMP_HOME" PATH="$BIN" WEB_XP_STATE_DIR="$state" \
+    bash "$REPO_ROOT/tools/review-stop-hook.sh" <<< '{"session_id":"s1","cwd":"'"$proj"'"}'
+  [ "$status" -eq 0 ]
+  assert_output_matches 'handing off'
+  assert_output_matches 'a.js:2'
+  # the counter resets so the next change starts fresh
+  [ ! -f "$proj/.git/.web-xp-review-blocks" ]
+}
+
 @test "install records the real installed commit in .web-xp-install-info" {
   run_install
   [ "$status" -eq 0 ]

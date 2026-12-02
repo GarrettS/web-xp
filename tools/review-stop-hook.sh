@@ -93,8 +93,22 @@ out_file="${gitdir}/.web-xp-review-findings.json"
 blocks="$(cat "$blocks_file" 2>/dev/null || echo 0)"
 [ "$blocks" -ge 0 ] 2>/dev/null || blocks=0
 
-# Hard safety: never trap Claude past a few review rounds on one change.
-if [ "$blocks" -ge 6 ]; then rm -f "$blocks_file" 2>/dev/null; exit 0; fi
+# Hard safety: never trap the turn past a few review rounds on one change. When
+# the cap is reached, hand off to the user instead of allowing in silence —
+# surface the open findings from the last run so they are not lost, then allow
+# the stop.
+if [ "$blocks" -ge 3 ]; then
+  remaining="$(jq -r '.[] | "  - \(.file):\(.line) [\(.rule)] \(.problem)"' "$out_file" 2>/dev/null | head -40)"
+  rm -f "$blocks_file" 2>/dev/null
+  if [ -n "$remaining" ]; then
+    handoff="Codex did not come back clean after 3 review rounds on this change, so the gate is handing off rather than looping further. Open findings from the last run:
+${remaining}
+
+Decide each one with the user: fix it, or record it in prd/review-exclusions.md if it is out of scope. The gate reviews again on the next turn."
+    jq -n --arg m "$handoff" '{systemMessage:$m}'
+  fi
+  exit 0
+fi
 
 # Per-worktree lock, so two sessions do not run Codex on the same worktree at once.
 # macOS has no flock; use an atomic mkdir. If the lock is held, allow this stop
