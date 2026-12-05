@@ -349,9 +349,28 @@ fi
 
 # ---- CSS ----
 
-check "CSS missing space after colon" \
-  '^\s+[a-z-]+:[^ /]' \
-  '*.css'
+# A declaration with no space after its colon ("margin:0") is a style
+# violation. The same "name:token" shape also appears in selectors as a
+# pseudo-class (label:not(.x), a:hover, li:nth-child(2)) or a pseudo-element
+# (p::before), and those are not declarations. Tell them apart by how the line
+# ends: a declaration ends with its value (usually ';'), while a selector line
+# ends with '{' (opening the rule) or ',' (a member of a selector list). Keep
+# the match, then drop lines that end with '{' or ',', so every pseudo-class
+# and pseudo-element is allowed without naming each one.
+COLON_LABEL="CSS missing space after colon"
+COLON_HITS=$(grep -rn --include='*.css' -E '^\s+[a-z-]+:[^ /]' . 2>/dev/null \
+  | grep -Ev "$EXCLUDES" \
+  | grep -Ev '[{,][[:space:]]*$' \
+  || true)
+
+if [ -z "$COLON_HITS" ]; then
+  echo -e "${GREEN}PASS${NC}  $COLON_LABEL"
+else
+  echo -e "${RED}FAIL${NC}  $COLON_LABEL"
+  echo "$COLON_HITS" | head -20
+  echo ""
+  FAIL=1
+fi
 
 # Hex belongs in a --token: #hex custom-property definition (the :root palette);
 # hardcoding it in an ordinary rule is the violation. Drop custom-property lines,

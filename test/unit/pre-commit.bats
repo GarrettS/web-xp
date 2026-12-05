@@ -141,3 +141,58 @@ var x = 1;'
   assert_output_matches 'FAIL.*var'
   assert_output_not_matches 'WARN.*var'
 }
+
+@test "pseudo-class selector does not trip the colon check" {
+  write_fixture "style.css" '.assign-form {
+  label:not(.assign-day) {
+    display: flex;
+  }
+}'
+  run_checker
+  assert_output_matches 'PASS.*missing space after colon'
+  assert_output_not_matches 'FAIL.*missing space after colon'
+}
+
+@test "common pseudo-classes do not trip the colon check" {
+  write_fixture "style.css" 'a:hover {
+  color: blue;
+}
+li:first-child {
+  margin: 0;
+}
+input:focus {
+  outline: none;
+}'
+  run_checker
+  assert_output_matches 'PASS.*missing space after colon'
+  assert_output_not_matches 'FAIL.*missing space after colon'
+}
+
+@test "pseudo-element selector does not trip the colon check" {
+  write_fixture "style.css" 'p::before {
+  content: "";
+}'
+  run_checker
+  assert_output_matches 'PASS.*missing space after colon'
+  assert_output_not_matches 'FAIL.*missing space after colon'
+}
+
+@test "pseudo-class in a selector list does not trip the colon check" {
+  write_fixture "style.css" 'a:hover,
+a:focus {
+  color: blue;
+}'
+  run_checker
+  assert_output_matches 'PASS.*missing space after colon'
+  assert_output_not_matches 'FAIL.*missing space after colon'
+}
+
+@test "declaration missing space after colon still fails" {
+  write_fixture "style.css" '.box {
+  color:red;
+}'
+  run_checker
+  [ "$status" -eq 1 ]
+  assert_output_matches 'FAIL.*missing space after colon'
+  assert_output_matches 'color:red'
+}
