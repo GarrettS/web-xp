@@ -181,6 +181,30 @@ unregister_gate_hook() {
 
 unregister_gate_hook
 
+# Remove the exclusions permission rules install.sh added. Keeps every other rule,
+# including "$defaults" in the soft-deny list.
+STATE_EDIT_DENY="Edit(~/.web-xp/state/**)"
+APPROVE_BASH_DENY="Bash(*web-xp-approve-exclusions*)"
+APPROVE_SOFT_DENY="Writing, copying, moving, or deleting files in ~/.web-xp/state, or running web-xp-approve-exclusions: only the user approves review exclusions"
+
+unregister_permission_rules() {
+  local settings="$CLAUDE_SETTINGS" tmp
+  command -v jq >/dev/null 2>&1 || return 0
+  [ -f "$settings" ] || return 0
+  tmp="$(mktemp)"
+  if jq --arg e "$STATE_EDIT_DENY" --arg b "$APPROVE_BASH_DENY" --arg s "$APPROVE_SOFT_DENY" '
+      (if (.permissions.deny | type) == "array" then .permissions.deny |= map(select(. != $e and . != $b)) else . end)
+      | (if (.autoMode.soft_deny | type) == "array" then .autoMode.soft_deny |= map(select(. != $s)) else . end)
+    ' "$settings" > "$tmp"; then
+    mv "$tmp" "$settings"
+  else
+    rm -f "$tmp"
+  fi
+  return 0
+}
+
+unregister_permission_rules
+
 rm -rf "$WEB_XP_DIR"
 
 echo "Web XP was removed from this machine."

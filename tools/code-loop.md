@@ -127,16 +127,37 @@ resolved in one place instead of a side channel:
   next round feeds it to Codex, which either withdraws the finding or — if you
   asked how it is reached — fills in the finding's `trigger` field with a
   concrete accidental scenario so you can judge it.
-- **Defer a propagating gap.** A conformance gap whose fix would reach beyond the
-  touched construct — into other constructs, or a larger refactor — is not forced
-  into this change. Note it in the review-responses file so the loop stops
-  raising it, and file it as a separate issue, or split a whole propagating tier
-  into its own commit or branch.
+- **Defer only what Touched-Construct Ownership allows.** A touched construct
+  with no dependencies outside this task — no code outside the change that the
+  fix would have to change — is brought into conformance in this change. A
+  construct with dependencies outside this task gets the shared base — shared
+  CSS classes, a common helper — extracted into the module or file that owns it,
+  applied to the constructs in this change; only the other constructs may move
+  onto it later. File an issue for that remaining work and cite it in the
+  review-responses file.
+
+  Every deferral goes through the **deferral pass**. A separate Codex run reads
+  Claude's responses and any unapproved ledger changes, finds each deferral, and
+  must return a verdict on it in order: does the construct have dependencies
+  outside this task; if so, is the shared base applied in this change; does the
+  cited issue exist, name the construct, describe the remaining work, and match
+  what Claude says. The script
+  fetches each cited issue from the tracker itself, so Claude cannot supply its
+  text, and an issue it cannot fetch counts as not filed. The script enforces the
+  verdicts: a deferral stands only when all three checks pass and Codex accepts
+  it; every other deferral becomes a finding, and a missing or invalid verdict
+  hands the review back.
 - **Settled decisions.** A finding whose answer depends on the use-case or
   product intent is for the user to decide, not either agent. Record the decision
-  and its reason in `prd/review-exclusions.md`. The loop feeds that ledger to
-  Codex on every run, so a closed question is not re-raised. (Only the general
-  pass reads the ledger today; see [Limitations](#limitations).)
+  and its reason in `prd/review-exclusions.md`, then ask the user to run
+  `~/.web-xp/bin/web-xp-approve-exclusions` in their own terminal. It shows what
+  changed since the last approval and asks. The loop feeds the ledger to Codex on
+  every run, so a closed question is not re-raised, but only an approved version
+  counts as decisions: changes made since the last approval go to Codex marked
+  as not decisions, and `finish.sh` will not merge a ledger change the user has
+  not approved. The agent can write the ledger; without the approval, one false
+  entry would switch off review of the code it names. (Only the general pass
+  reads the ledger today; see [Limitations](#limitations).)
 - **Stop to ask the user.** When a finding needs the user, create
   `<git-dir>/.web-xp-review-ask-user`. The Stop hook then lets the turn end so
   Claude can ask, instead of blocking until Codex is clean.
@@ -154,6 +175,21 @@ committed):
 - `.web-xp-review-ask-user` — the marker that lets the turn end to ask the user.
 - `.web-xp-codex-last.log` — Codex's streamed reasoning, kept off-screen;
   consulted only when a pass returns invalid output.
+
+Ledger approvals are kept outside the worktree, in the state directory
+(`${WEB_XP_STATE_DIR:-~/.web-xp/state}`), keyed by the repo's main worktree path
+so every worktree of a repo shares them:
+
+- `<repo-key>.review-exclusions.approved/<hash>.md` — one copy of each approved
+  ledger version, named by its git blob hash.
+- `<repo-key>.review-exclusions.log` — one line per approval: time, hash,
+  worktree.
+- `<repo-key>.issue-view` — you write this: one line, the command that prints an
+  issue, with `{id}` where the reference goes (for example
+  `bash ~/bin/linear-issue {id}`). The deferral pass runs it for each cited
+  reference. Without it, GitHub references (`#N`, issue URLs) are fetched with
+  `gh`; other references count as not filed. It lives outside the worktree so the
+  agent cannot point it at text it wrote.
 
 ## Stop hook
 
@@ -240,6 +276,16 @@ fixer locates references by name.
 - **The naming extractor is text, not a parser** — it over-extracts at the
   margins (harmless; the judge filters) and does not see class names built by
   string concatenation.
+- **Ledger approval is a barrier, not proof.** On one machine an agent running
+  as the user with full shell access can write anything the user can.
+  `install.sh` adds rules to `~/.claude/settings.json` that block the direct
+  routes in every permission mode, including auto mode: a deny rule for edits
+  under `~/.web-xp/state` and for running `web-xp-approve-exclusions`, and an
+  auto-mode soft-deny entry so the classifier blocks indirect writes (`cp`, `mv`,
+  a script). The approval command's terminal check only stops an accidental run;
+  `script` can fake a terminal. A forged approval still leaves a log line and a
+  transcript record. The rules name the default state directory; if you set
+  `WEB_XP_STATE_DIR`, add matching rules for it.
 - **Only the general pass reads the exclusions ledger.** A class-name decision
   cannot yet be excluded; the naming pass still flags it.
 - **The reviewer runs with `-s workspace-write`** so it can write its findings

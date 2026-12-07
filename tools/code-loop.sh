@@ -51,6 +51,8 @@ shopt -s nocasematch
 script_dir="$(cd "${0%/*}" 2>/dev/null && pwd)"
 diff_builder="${script_dir}/review-diff.sh"
 scope_filter="${script_dir}/review-scope.sh"
+# The approval check for the review-exclusions ledger, shared with finish.sh.
+exclusions_lib="${script_dir}/review-exclusions.sh"
 
 # Optional first argument: the worktree to review. Default is the current
 # directory. Everything below runs relative to it, so the review targets this
@@ -75,7 +77,9 @@ naming_raw="$(mktemp)"
 naming_findings="$(mktemp)"
 diff_file="$(mktemp)"
 touched_tmp="$(mktemp)"
-trap 'rm -f "$general" "$naming_raw" "$naming_findings" "$diff_file" "$touched_tmp"' EXIT
+deferral_raw="$(mktemp)"
+deferral_findings="$(mktemp)"
+trap 'rm -f "$general" "$naming_raw" "$naming_findings" "$diff_file" "$touched_tmp" "$deferral_raw" "$deferral_findings"' EXIT
 
 # Fail early and plainly if a prerequisite is missing. No `claude` — this script
 # does not fix anything.
@@ -84,6 +88,9 @@ for tool in git jq codex; do
 done
 [ -f "$standard" ] || { echo "standard not found: $standard (run install.sh)"; exit 2; }
 [ -f "$diff_builder" ] || { echo "missing change-set builder: $diff_builder (reinstall)"; exit 2; }
+[ -f "$exclusions_lib" ] || { echo "missing exclusions check: $exclusions_lib (reinstall)"; exit 2; }
+# shellcheck source=review-exclusions.sh
+. "$exclusions_lib"
 git rev-parse --verify HEAD >/dev/null 2>&1 || { echo "no commit to diff against (HEAD is unborn)"; exit 2; }
 
 # A usable result is a JSON array whose every element carries the five fields
@@ -156,6 +163,104 @@ ${names}" < /dev/null 2>&1 | show_codex || naming_rc=$?
   echo "  naming pass: $(jq 'length' "$naming_findings" 2>/dev/null || echo 0) name(s) flagged"
 }
 
+# Deferral pass. Every place Claude leaves a finding unfixed for later — in its
+# responses, or in unapproved changes to the exclusions ledger — goes to a
+# reviewer that must judge it against Touched-Construct Ownership, in order:
+#   - a construct with no dependencies outside this task is not deferrable; it
+#     is brought into conformance in this change;
+#   - a construct with dependencies outside this task: the shared base is
+#     extracted into the module or file that owns it and applied to the
+#     constructs in this change; only the other constructs may wait;
+#   - what waits needs an issue, and the reviewer vets that issue's text.
+# The script fetches each cited issue itself, so Claude cannot supply the text.
+# The command that prints an issue is set by the user, outside the worktree, in
+# ${state_dir}/<repo-key>.issue-view ({id} is replaced by the issue reference);
+# without it, GitHub references are fetched with gh. An issue that cannot be
+# fetched counts as not filed.
+# The script enforces the verdicts: a deferral the reviewer accepts is still
+# rejected when any check failed, a reviewer failure or invalid output hands the
+# review back, and every rejected deferral becomes a finding.
+run_deferral_pass() {
+  echo "[]" > "$deferral_findings"
+  local claims=""
+  [ -f "$resp_file" ] && claims="${claims}Claude's responses to your findings:
+$(cat "$resp_file")
+"
+  [ "$ledger_unapproved" -eq 1 ] && claims="${claims}
+Changes to the exclusions ledger that the maintainer has not approved:
+$(exclusions_diff .)
+"
+  [ -n "$claims" ] || { echo "  deferral pass: no responses or unapproved ledger changes"; return 0; }
+
+  # Fetch every issue the claims cite: GitHub URLs, #N, and tracker keys
+  # such as GAR-56.
+  local key view_cfg view_cmd refs ref text issues=""
+  key="$(exclusions_repo_key . 2>/dev/null || true)"
+  view_cfg="$(exclusions_state_dir)/${key}.issue-view"
+  view_cmd=""
+  [ -n "$key" ] && [ -f "$view_cfg" ] && view_cmd="$(head -n 1 "$view_cfg")"
+  refs="$(printf '%s' "$claims" \
+    | grep -oE 'https://github\.com/[^[:space:])]+/issues/[0-9]+|#[0-9]+|\b[A-Z][A-Z0-9]+-[0-9]+\b' \
+    | sort -u || true)"
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    text=""
+    if [ -n "$view_cmd" ]; then
+      text="$(bash -c "${view_cmd//\{id\}/$ref}" 2>/dev/null || true)"
+    elif command -v gh >/dev/null 2>&1 && [[ "$ref" =~ ^(#|https://github\.com/) ]]; then
+      text="$(gh issue view "${ref#\#}" --json title,state,body \
+        -q '"Title: \(.title)\nState: \(.state)\n\(.body)"' 2>/dev/null || true)"
+    fi
+    issues="${issues}
+=== Issue ${ref} ===
+${text:-NOT FOUND: the tracker returned nothing for this reference. Treat it as not filed.}
+"
+  done <<< "$refs"
+  [ -n "$issues" ] || issues="(No issue reference was cited.)"
+
+  : > "$deferral_raw"
+  local deferral_rc=0
+  [ "$verbose" = "1" ] && echo "  ── Codex · deferral pass ──"
+  codex exec --skip-git-repo-check -s workspace-write "Read the section Touched-Construct Ownership in ${standard}. Below are Claude's statements about findings it has not fixed. Find every deferral in them: each place Claude leaves a finding or a nonconforming construct unfixed and says it is, or will be, handled later or elsewhere — deferred, pre-existing, out of scope, filed, a follow-up, a separate issue. Read the construct in the working tree. Judge each deferral in this order:
+- outside_deps: does the construct have dependencies outside this task — code outside this change that the fix would have to change? List them in outside_deps_found, or leave it empty. If there are none, the deferral is invalid: the construct must be brought into conformance in this change. Push back: say what to fix here.
+- shared_base_applied: if it has dependencies outside this task, has the shared base been extracted into the module or file that owns it and applied to the constructs in the current change? If not, the deferral is invalid. Only the other constructs may be left to move onto it later.
+- issue_ok: the work that is left must be recorded in an issue. The texts of the cited issues, fetched from the tracker by the review script, are below; Claude did not supply them. The issue must exist, name the construct, describe the remaining work, and match what Claude says about it. A reference marked NOT FOUND is not filed.
+Write ONLY a JSON array to ${deferral_raw}, one element per deferral: {\"file\":\"\",\"line\":0,\"construct\":\"\",\"claim\":\"Claude's words\",\"outside_deps\":false,\"outside_deps_found\":\"\",\"shared_base\":\"the shared base, or empty\",\"shared_base_applied\":false,\"issue\":\"the reference as cited, or empty\",\"issue_ok\":false,\"verdict\":\"accept\" or \"reject\",\"reason\":\"\"}. Use [] only when there is no deferral. Put nothing else in that file.
+
+${claims}
+Issues fetched from the tracker:
+${issues}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
+  if [ "$deferral_rc" -ne 0 ]; then
+    echo "  deferral pass: reviewer did not complete (exit ${deferral_rc}) — handing back to you (see ${codex_log})"
+    exit 3
+  fi
+  jq -e 'type == "array" and all(.[];
+      (.file | type == "string") and (.line | type == "number") and
+      (.construct | type == "string") and (.claim | type == "string") and
+      (.outside_deps | type == "boolean") and (.outside_deps_found | type == "string") and (.shared_base_applied | type == "boolean") and
+      (.issue | type == "string") and (.issue_ok | type == "boolean") and
+      (.verdict | type == "string") and (.reason | type == "string"))' "$deferral_raw" >/dev/null 2>&1 \
+    || { echo "  deferral pass: reviewer did not return valid verdicts — handing back to you (see ${codex_log})"; exit 3; }
+  # A deferral stands only when the construct has dependencies outside this
+  # task, the shared base is applied in this change, the issue checks out, and
+  # the reviewer accepted it.
+  jq '[.[] | select((.outside_deps and .shared_base_applied and .issue_ok and .verdict == "accept") | not) | {
+        file, line,
+        rule: "Touched-Construct Ownership — deferral rejected",
+        problem: ("Deferral of `" + .construct + "` rejected: " +
+          (if (.outside_deps | not) then "it has no dependencies outside this task, so it is brought into conformance in this change. "
+           elif (.shared_base_applied | not) then "it has dependencies outside this task (" + .outside_deps_found + "), and the shared base (" + .shared_base + ") is not yet extracted and applied to the constructs in this change. "
+           elif (.issue_ok | not) then "the cited issue (" + (if .issue == "" then "none" else .issue end) + ") does not exist or does not record the remaining work. "
+           else "" end) + .reason),
+        fix: (if (.outside_deps | not) then "Fix `" + .construct + "` in this change, and withdraw the deferral."
+              elif (.shared_base_applied | not) then "Extract " + .shared_base + " into the module or file that owns it and apply it to the constructs in this change; defer only the others."
+              else "File an issue that names `" + .construct + "` and describes the remaining work, and cite it; or fix it in this change." end),
+        trigger: ""
+      }]' "$deferral_raw" > "$deferral_findings" 2>/dev/null \
+    || { echo "  deferral pass: could not read the verdicts — handing back to you (see ${codex_log})"; exit 3; }
+  echo "  deferral pass: $(jq 'length' "$deferral_raw") deferral(s) judged, $(jq 'length' "$deferral_findings") rejected"
+}
+
 # --- review ---
 
 # Round tracking + state, shared with the Stop hook (review-stop-hook.sh). These
@@ -215,16 +320,23 @@ touched_files="$(printf '%s' "$touched_files" | sort -u)"
 
 # Discussion context fed to Codex alongside the change:
 #   - the maintainer's settled decisions (prd/review-exclusions.md), so Codex
-#     stops re-raising questions the user has already closed;
+#     stops re-raising questions the user has already closed. Only a version the
+#     maintainer approved counts as decisions; changes the agent made since go in
+#     marked as not decisions (review-exclusions.sh);
 #   - Claude's responses to the last round's findings (resp_file), so a dispute
 #     or a request to explain a trigger is answered inside the loop, not through
-#     a side channel.
+#     a side channel. Deferrals in it are judged by the deferral pass below.
 context=""
-if [ -f prd/review-exclusions.md ]; then
-  echo "  feeding Codex the maintainer's review-exclusions ledger"
+ledger_unapproved=0
+if [ -f "$exclusions_ledger" ]; then
+  if exclusions_is_approved .; then
+    echo "  feeding Codex the maintainer's approved review-exclusions ledger"
+  else
+    ledger_unapproved=1
+    echo "  the review-exclusions ledger has changes the maintainer has not approved; Codex sees them as not decisions"
+  fi
   context="${context}
-The maintainer has decided the following are out of scope and must NOT be flagged (each with its reason). Do not raise these again:
-$(cat prd/review-exclusions.md)
+$(exclusions_context .)
 "
 fi
 if [ -f "$resp_file" ]; then
@@ -244,7 +356,7 @@ general_rc=0
 [ "$verbose" = "1" ] && echo "── Codex · reviewing the change ──"
 codex exec --skip-git-repo-check -s workspace-write "Read ${standard}. The change under review is the unified diff in ${diff_file}. It touches these code files:
 ${touched_files}
-Read each of those files in full from the working tree, then review the change against that standard. Apply Touched-Construct Ownership: for every construct the diff touches — a function, a component, a selector block — judge the WHOLE construct against the standard, not only the lines that changed, so a changed line left inside a nonconforming construct is caught. Do NOT flag constructs the diff does not touch, or the rest of a file; a construct touched only to update a reference (a renamed symbol's call sites, an import path) needs only that reference correct, not a whole-construct audit. Keep each fix proportionate and local — a rename, an extraction, a dead branch; if bringing a touched construct into conformance would require changing other constructs or a larger refactor, say so in the finding's \"fix\" so it can be deferred to a separate issue rather than forced now.
+Read each of those files in full from the working tree, then review the change against that standard. Apply Touched-Construct Ownership: for every construct the diff touches — a function, a component, a selector block — judge the WHOLE construct against the standard, not only the lines that changed, so a changed line left inside a nonconforming construct is caught. Do NOT flag constructs the diff does not touch, or the rest of a file; a construct touched only to update a reference (a renamed symbol's call sites, an import path) needs only that reference correct, not a whole-construct audit. Keep each fix proportionate and local — a rename, an extraction, a dead branch. A touched construct with no dependencies outside this task — no code outside this change that the fix would have to change — is brought into conformance in this change; do not offer to defer it. When a touched construct has dependencies outside this task, say in the finding's \"fix\" to extract the shared base into the module or file that owns it and apply it to the constructs in this change; only the other constructs may move onto it later, under a separate issue.
 ${context}
 Write ONLY a JSON array to ${general}. Each element: {\"file\":\"\",\"line\":0,\"rule\":\"\",\"problem\":\"\",\"fix\":\"\",\"trigger\":\"\"}. In \"trigger\", when a finding's seriousness depends on how it is reached, describe how it could happen in normal use, especially by accident; use \"\" for a clear-cut rule violation. Use [] when there are no violations. Put nothing else in that file." < /dev/null 2>&1 | show_codex || general_rc=$?
 if [ "$general_rc" -ne 0 ]; then
@@ -254,9 +366,11 @@ fi
 valid_findings "$general" \
   || { echo "general reviewer did not return valid findings JSON — handing back to you (see ${codex_log})"; exit 3; }
 
-# Naming pass, then merge both into the findings file.
+# Deferral pass, then the naming pass, then merge all three into the findings
+# file.
+run_deferral_pass
 run_naming_pass
-jq -s '.[0] + .[1]' "$general" "$naming_findings" > "$out"
+jq -s '.[0] + .[1] + .[2]' "$general" "$deferral_findings" "$naming_findings" > "$out"
 
 count="$(jq 'length' "$out")"
 
@@ -268,6 +382,7 @@ echo "$count"     > "$findings_file"  2>/dev/null || true
 if [ "$count" -eq 0 ]; then
   echo "── Codex round ${round} response: clean — no findings ──"
   echo "Codex is satisfied. If you are confident the work meets the requirement, present it to the user."
+  [ "$ledger_unapproved" -eq 1 ] && echo "The review-exclusions ledger has unapproved changes; finish.sh will not merge them. Show the user the ledger change and ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal; never write the approval yourself."
   exit 0
 fi
 
@@ -278,5 +393,6 @@ echo
 echo "Next steps:"
 echo "  - Fix each finding you agree with, then run this script again (round $((round + 1)))."
 echo "  - To dispute a finding, or to ask how it is triggered, write your reasoning to ${resp_file} and re-run; Codex will reconsider and, if asked, describe the accidental-trigger scenario."
-echo "  - For a finding whose answer depends on the use-case or product intent, do not fix or dismiss it yourself: describe how it could happen by accident, then create ${ask_marker} and stop to ask the user. Record their decision and the reason in prd/review-exclusions.md."
+echo "  - For a finding whose answer depends on the use-case or product intent, do not fix or dismiss it yourself: describe how it could happen by accident, then create ${ask_marker} and stop to ask the user. Write their decision and the reason in prd/review-exclusions.md, then ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal. The entry has no effect until they do."
+[ "$ledger_unapproved" -eq 1 ] && echo "  - The review-exclusions ledger has unapproved changes. Codex reviewed as if they were absent. Ask the user to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal; never write the approval yourself."
 exit 0

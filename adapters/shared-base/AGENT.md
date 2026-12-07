@@ -24,7 +24,7 @@ Apply the standard to the new code you write for the user's request. Do not refa
    2. For each finding Codex returns:
       - **If you agree** — fix it. The user approves the change through their normal approval flow.
       - **Else if you think it is wrong, or need to know how it is triggered** — write your reasoning to the review-responses file named in the loop's output; Codex reconsiders next round.
-      - **Else** (its answer depends on the use-case or product intent) — do not decide alone: describe how it could happen by accident, stop and ask the user, and record the decision in `prd/review-exclusions.md`.
+      - **Else** (its answer depends on the use-case or product intent) — do not decide alone: describe how it could happen by accident, stop and ask the user, record the decision in `prd/review-exclusions.md`, and ask the user to run `~/.web-xp/bin/web-xp-approve-exclusions` in their own terminal. Never approve exclusions yourself; never record a deferral, an issue, or a decision that does not exist.
    3. Re-run the loop; while it still returns findings, repeat the handling above.
    4. When it returns none, check your confidence:
       - **If you are confident the result meets the requirement** — present it.
