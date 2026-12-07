@@ -129,26 +129,35 @@ resolved in one place instead of a side channel:
   concrete accidental scenario so you can judge it.
 - **Defer only what Touched-Construct Ownership allows.** A touched construct
   with no dependencies outside this task — no code outside the change that the
-  fix would have to change — is brought into conformance in this change. A
-  construct with dependencies outside this task gets the shared base — shared
-  CSS classes, a common helper — extracted into the module or file that owns it,
-  applied to the constructs in this change; only the other constructs may move
-  onto it later. File an issue for that remaining work.
+  fix would have to change — is brought into conformance in this change. Filing a
+  bug never removes the duty to refactor now. A deferral goes through these
+  steps, in order, each written in the review-responses file:
+  1. **Prove scope creep.** List the dependencies outside this task, with file
+     and line, that the fix would have to change. Codex checks each one in the
+     working tree. With none, the construct is fixed in this change.
+  2. **Propose the refactoring and draft the issue.** The refactoring is what
+     this change can do: the shared base extracted into the module or file that
+     owns it, applied to the constructs in this change, so the outside
+     dependencies can move onto it. The draft names the construct, lists the
+     outside dependencies to migrate, and describes the refactoring.
+  3. **Get approval for both.** The script records Codex's approval with an id
+     (`D1`, `D2`, ...) in the state directory, where Claude cannot create one.
+  4. **Apply the local fix and refactor.** Report it under the id, with no
+     issue.
+  5. **Get approval for the applied fix.**
+  6. **Redraft the issue if the fix changed anything,** until Codex approves the
+     draft. The script records the approved fix and final draft.
+  7. **File the issue, including the patch and details.** Give the id, the
+     issue's link, and its text.
 
-  When Claude claims it filed an issue, Claude must prove it: the
-  review-responses file gives the issue's link and its text. No link, no
-  deferral.
-
-  Every deferral goes through the **deferral pass**. A separate Codex run reads
-  Claude's responses and any unapproved ledger changes, finds each deferral, and
-  must return a verdict on it in order: does the construct have dependencies
-  outside this task; if so, is the shared base applied in this change; did Codex
-  open the issue's link, and does the issue match Claude's text, name the
-  construct, and describe the remaining work. This run has network access so
-  Codex can open the link; the other runs stay offline. A link Codex cannot open
-  leaves the claim unproven. The script enforces the verdicts: a deferral stands
-  only when every check passes and Codex accepts it; every other deferral becomes
-  a finding, and a missing or invalid verdict hands the review back.
+  Every deferral goes through the **deferral pass**, a separate Codex run over
+  Claude's responses and any unapproved ledger changes. It has network access so
+  Codex can open the issue's link; the other runs stay offline. The script
+  enforces the order: an issue filed before step 3 or step 6, an id not on
+  record, a link Codex cannot open, or an issue that does not match the approved
+  draft or lacks the patch and details fails the deferral. Every deferral short
+  of a proven issue stays a finding, so the loop cannot come back clean in
+  between. A missing or invalid verdict hands the review back.
 - **Settled decisions.** A finding whose answer depends on the use-case or
   product intent is for the user to decide, not either agent. Record the decision
   and its reason in `prd/review-exclusions.md`, then ask the user to run
@@ -186,6 +195,11 @@ so every worktree of a repo shares them:
   ledger version, named by its git blob hash.
 - `<repo-key>.review-exclusions.log` — one line per approval: time, hash,
   worktree.
+- `<worktree-key>.deferral-approvals.json` — the deferral requests Codex
+  approved in that worktree: id, file, construct, the outside dependencies, the
+  approved refactoring and issue draft, the time, and, once Codex approves them,
+  the applied fix and the final draft. Written only by the deferral pass. `worktree-key` is the worktree's
+  path with `/` replaced by `%`.
 
 ## Stop hook
 

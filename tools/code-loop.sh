@@ -165,22 +165,29 @@ ${names}" < /dev/null 2>&1 | show_codex || naming_rc=$?
 
 # Deferral pass. Every place Claude leaves a finding unfixed for later — in its
 # responses, or in unapproved changes to the exclusions ledger — goes to a
-# reviewer that must judge it against Touched-Construct Ownership, in order:
-#   - a construct with no dependencies outside this task is not deferrable; it
-#     is brought into conformance in this change;
-#   - a construct with dependencies outside this task: the shared base is
-#     extracted into the module or file that owns it and applied to the
-#     constructs in this change; only the other constructs may wait;
-#   - what waits needs an issue. When Claude claims it filed one, Claude must
-#     prove it: the responses give the issue's link and its text. The reviewer
-#     opens the link and checks the issue exists, matches that text, names the
-#     construct, and describes the remaining work. No link, a link the reviewer
-#     cannot open, or an issue that does not match fails the deferral.
-# This pass runs Codex with network access so it can open the link; the other
-# passes stay offline.
-# The script enforces the verdicts: a deferral the reviewer accepts is still
-# rejected when any check failed, a reviewer failure or invalid output hands the
-# review back, and every rejected deferral becomes a finding.
+# reviewer that judges it against Touched-Construct Ownership. A deferral goes
+# through these steps, in order, each written in the review-responses file:
+#
+#   1. Prove scope creep: list the dependencies outside this task, with file and
+#      line, that the fix would have to change.
+#   2. Propose the refactoring that can be done in this change (the shared base
+#      extracted into the module or file that owns it, applied to the constructs
+#      in this change) and draft the issue for the rest.
+#   3. Approval of the refactoring and the draft. The script records it with an
+#      id in the state dir, outside the worktree, so Claude cannot create one.
+#   4. Apply the local fix and refactor; report it under the id, with no issue.
+#   5. Approval of the applied fix.
+#   6. If the fix changed anything, redraft the issue until it is approved. The
+#      script records the approved fix and final draft on the approval.
+#   7. File the issue, including the patch and details, and prove it: give the
+#      id, the issue's link, and its text. The reviewer opens the link and checks
+#      it against the approved draft and the patch.
+#
+# A step out of order, an id the script did not record, a link the reviewer
+# cannot open, or an issue that does not match fails the deferral. Every
+# deferral that is not complete is a finding, so the loop cannot come back clean
+# until the issue is filed and proven. This pass runs Codex with network access
+# so it can open the link; the other passes stay offline.
 run_deferral_pass() {
   echo "[]" > "$deferral_findings"
   local claims=""
@@ -193,14 +200,42 @@ $(exclusions_diff .)
 "
   [ -n "$claims" ] || { echo "  deferral pass: no responses or unapproved ledger changes"; return 0; }
 
+  # Approvals recorded by earlier rounds of this worktree.
+  local top approvals_file approvals
+  top="$(git rev-parse --show-toplevel)"
+  approvals_file="$(exclusions_state_dir)/$(printf '%s' "$top" | tr '/' '%').deferral-approvals.json"
+  approvals="[]"
+  [ -f "$approvals_file" ] && approvals="$(cat "$approvals_file")"
+  jq -e 'type == "array"' <<< "$approvals" >/dev/null 2>&1 || approvals="[]"
+
   : > "$deferral_raw"
   local deferral_rc=0
   [ "$verbose" = "1" ] && echo "  ── Codex · deferral pass ──"
-  codex exec --skip-git-repo-check -s workspace-write -c sandbox_workspace_write.network_access=true "Read the section Touched-Construct Ownership in ${standard}. Below are Claude's statements about findings it has not fixed. Find every deferral in them: each place Claude leaves a finding or a nonconforming construct unfixed and says it is, or will be, handled later or elsewhere — deferred, pre-existing, out of scope, filed, a follow-up, a separate issue. Read the construct in the working tree. Judge each deferral in this order:
-- outside_deps: does the construct have dependencies outside this task — code outside this change that the fix would have to change? List them in outside_deps_found, or leave it empty. If there are none, the deferral is invalid: the construct must be brought into conformance in this change. Push back: say what to fix here.
-- shared_base_applied: if it has dependencies outside this task, has the shared base been extracted into the module or file that owns it and applied to the constructs in the current change? If not, the deferral is invalid. Only the other constructs may be left to move onto it later.
-- issue_opened and issue_ok: the work that is left must be recorded in an issue, and Claude must prove it filed it. Claude's statement must give the issue's link and the issue's text. Open the link yourself; you have network access for this. Set issue_opened true only if you opened the link and read the issue there. Set issue_ok true only if the issue exists, matches the text Claude gave, names the construct, and describes the remaining work. No link, a link you cannot open, or an issue that does not match: both stay false as applicable, and the deferral is invalid. Never take Claude's text as proof on its own.
-Write ONLY a JSON array to ${deferral_raw}, one element per deferral: {\"file\":\"\",\"line\":0,\"construct\":\"\",\"claim\":\"Claude's words\",\"outside_deps\":false,\"outside_deps_found\":\"\",\"shared_base\":\"the shared base, or empty\",\"shared_base_applied\":false,\"issue\":\"the link Claude gave, or empty\",\"issue_opened\":false,\"issue_ok\":false,\"verdict\":\"accept\" or \"reject\",\"reason\":\"\"}. Use [] only when there is no deferral. Put nothing else in that file.
+  codex exec --skip-git-repo-check -s workspace-write -c sandbox_workspace_write.network_access=true "Read the section Touched-Construct Ownership in ${standard}. Below are Claude's statements about findings it has not fixed. Find every deferral in them: each place Claude leaves a finding or a nonconforming construct unfixed and says it is, or will be, handled later or elsewhere — deferred, pre-existing, out of scope, filed, a follow-up, a separate issue, or a request to defer. Read the construct and the change in the working tree.
+
+A deferral goes through these steps, in order: (1) Claude proves scope creep; (2) Claude proposes the refactoring that can be done in this change and drafts the issue for the rest; (3) you approve both; (4) Claude applies the local fix and refactor; (5) you approve the applied fix; (6) if the fix changed anything, Claude redrafts the issue until you approve it; (7) Claude files the issue, including the patch and details, and proves it. Filing a bug never removes the duty to refactor now.
+
+For each deferral, set approval_id to the id Claude cites from the approvals on record below, or empty if it cites none. Set stage to \"request\" (no id), \"fix\" (an id, no issue filed yet), or \"issue\" (an id and a filed issue).
+
+stage request — steps 1 to 3:
+- outside_deps: does the construct have dependencies outside this task — code outside this change that the fix would have to change? Check every dependency Claude lists, and any you find, in the working tree. List the real ones (file and line) in outside_deps_found. With none, there is no scope creep: the construct is brought into conformance in this change. Push back: say what to fix here.
+- refactor_ok: does Claude propose a refactoring for this change — the shared base extracted into the module or file that owns it, applied to the constructs in this change — so the outside dependencies can move onto it? Summarize it in refactor.
+- draft_ok: does Claude give an issue draft that names the construct, lists the outside dependencies to migrate, and describes the proposed refactoring they will move onto? Copy the draft into draft.
+- If Claude has already filed an issue, the request is invalid: approval comes before filing.
+
+stage fix — steps 4 to 6:
+- fix_ok: is the refactoring applied in this change, done properly, so the outside dependencies can move onto it? Summarize what was applied, and where, in refactor.
+- draft_ok: does the current issue draft match the applied fix? If the fix differs from the approved refactoring, Claude must give a redrafted issue; judge the redraft. Copy the draft you judged into draft.
+
+stage issue — step 7:
+- issue_opened and issue_ok: open the link Claude gives yourself; you have network access for this. Set issue_opened true only if you opened the link and read the issue there. Set issue_ok true only if the issue matches the approved draft on record, includes the patch of the local fix and the details, names the construct, and lists the outside dependencies to migrate. Never take Claude's text as proof on its own.
+
+Set verdict to accept only when every check for the stage holds.
+
+Write ONLY a JSON array to ${deferral_raw}, one element per deferral: {\"file\":\"\",\"line\":0,\"construct\":\"\",\"claim\":\"Claude's words\",\"approval_id\":\"\",\"stage\":\"request\" or \"fix\" or \"issue\",\"outside_deps\":false,\"outside_deps_found\":\"\",\"refactor\":\"\",\"refactor_ok\":false,\"fix_ok\":false,\"draft\":\"\",\"draft_ok\":false,\"issue\":\"the link Claude gave, or empty\",\"issue_opened\":false,\"issue_ok\":false,\"verdict\":\"accept\" or \"reject\",\"reason\":\"\"}. Use false for checks that do not apply to the stage. Use [] only when there is no deferral. Put nothing else in that file.
+
+Approvals on record (recorded by the review script; Claude cannot add to them):
+${approvals}
 
 ${claims}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
   if [ "$deferral_rc" -ne 0 ]; then
@@ -210,30 +245,99 @@ ${claims}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
   jq -e 'type == "array" and all(.[];
       (.file | type == "string") and (.line | type == "number") and
       (.construct | type == "string") and (.claim | type == "string") and
-      (.outside_deps | type == "boolean") and (.outside_deps_found | type == "string") and (.shared_base_applied | type == "boolean") and
+      (.approval_id | type == "string") and (.stage | IN("request", "fix", "issue")) and
+      (.outside_deps | type == "boolean") and (.outside_deps_found | type == "string") and
+      (.refactor | type == "string") and (.refactor_ok | type == "boolean") and (.fix_ok | type == "boolean") and
+      (.draft | type == "string") and (.draft_ok | type == "boolean") and
       (.issue | type == "string") and (.issue_opened | type == "boolean") and (.issue_ok | type == "boolean") and
       (.verdict | type == "string") and (.reason | type == "string"))' "$deferral_raw" >/dev/null 2>&1 \
     || { echo "  deferral pass: reviewer did not return valid verdicts — handing back to you (see ${codex_log})"; exit 3; }
-  # A deferral stands only when the construct has dependencies outside this
-  # task, the shared base is applied in this change, the reviewer opened the
-  # issue and it checks out, and the reviewer accepted it.
-  jq '[.[] | select((.outside_deps and .shared_base_applied and .issue_opened and .issue_ok and .verdict == "accept") | not) | {
-        file, line,
-        rule: "Touched-Construct Ownership — deferral rejected",
-        problem: ("Deferral of `" + .construct + "` rejected: " +
-          (if (.outside_deps | not) then "it has no dependencies outside this task, so it is brought into conformance in this change. "
-           elif (.shared_base_applied | not) then "it has dependencies outside this task (" + .outside_deps_found + "), and the shared base (" + .shared_base + ") is not yet extracted and applied to the constructs in this change. "
-           elif (.issue == "") then "Claude gave no link to the issue it claims to have filed, so the claim is unproven. "
-           elif (.issue_opened | not) then "the link Claude gave (" + .issue + ") could not be opened, so the claim is unproven. "
-           elif (.issue_ok | not) then "the issue at " + .issue + " does not match Claude'"'"'s text or does not record the remaining work. "
-           else "" end) + .reason),
-        fix: (if (.outside_deps | not) then "Fix `" + .construct + "` in this change, and withdraw the deferral."
-              elif (.shared_base_applied | not) then "Extract " + .shared_base + " into the module or file that owns it and apply it to the constructs in this change; defer only the others."
-              else "Prove the issue: put its link and its text in the review-responses file, at a link Codex can open, naming `" + .construct + "` and describing the remaining work; or fix it in this change." end),
-        trigger: ""
-      }]' "$deferral_raw" > "$deferral_findings" 2>/dev/null \
+
+  # The stage comes from what Claude gave, not from the reviewer's label: no
+  # id is a request, an id with no issue is a fix report, an id with an issue
+  # is a filed issue.
+  local now new confirmed
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # Step 3: record approved requests. Ids continue from the existing record.
+  new="$(jq --argjson n "$(jq 'length' <<< "$approvals")" --arg t "$now" '
+      [.[] | select(.approval_id == "" and .issue == "" and .outside_deps and .refactor_ok and .draft_ok and .verdict == "accept")]
+      | to_entries
+      | map({id: ("D" + ((.key + $n + 1) | tostring)), file: .value.file, construct: .value.construct,
+             outside_deps: .value.outside_deps_found, refactor: .value.refactor, draft: .value.draft, time: $t})' \
+      "$deferral_raw")" \
     || { echo "  deferral pass: could not read the verdicts — handing back to you (see ${codex_log})"; exit 3; }
-  echo "  deferral pass: $(jq 'length' "$deferral_raw") deferral(s) judged, $(jq 'length' "$deferral_findings") rejected"
+  # Steps 5 and 6: record approved fixes, with the final approved draft.
+  confirmed="$(jq --argjson ap "$approvals" '
+      [.[] | select(.approval_id != "" and .issue == "" and .fix_ok and .draft_ok and .verdict == "accept")
+           | select(.approval_id as $i | [$ap[].id] | index($i))
+           | {id: .approval_id, fix: .refactor, draft: .draft}]' "$deferral_raw")" \
+    || { echo "  deferral pass: could not read the verdicts — handing back to you (see ${codex_log})"; exit 3; }
+  if [ "$(jq 'length' <<< "$new")" -gt 0 ] || [ "$(jq 'length' <<< "$confirmed")" -gt 0 ]; then
+    mkdir -p "$(dirname "$approvals_file")" \
+      && jq -n --argjson ap "$approvals" --argjson new "$new" --argjson c "$confirmed" --arg t "$now" '
+           ($ap + $new) | map(. as $r | ($c | map(select(.id == $r.id)) | first) as $m
+             | if $m then . + {fix_confirmed: true, fix: $m.fix, draft: $m.draft, fix_time: $t} else . end)' \
+         > "${approvals_file}.tmp" \
+      && mv "${approvals_file}.tmp" "$approvals_file" \
+      || { echo "  deferral pass: could not record approvals in ${approvals_file} — handing back to you"; exit 3; }
+  fi
+
+  # Every deferral that is not complete becomes a finding.
+  jq --argjson ap "$approvals" --argjson new "$new" '
+      def finding($problem; $fix): {file, line, rule: "Touched-Construct Ownership — deferral", problem: $problem, fix: $fix, trigger: ""};
+      def name: "`" + .construct + "`";
+      [.[] | . as $d |
+        if .approval_id == "" then
+          if .issue != "" then
+            finding("Deferral of " + name + " rejected: an issue was filed before approval. " + .reason;
+                    "Prove scope creep, propose the refactoring and the issue draft, and get approval before filing anything.")
+          elif (.outside_deps | not) then
+            finding("Deferral of " + name + " rejected: it has no dependencies outside this task, so there is no scope creep; it is brought into conformance in this change. " + .reason;
+                    "Fix " + name + " in this change, and withdraw the deferral.")
+          elif (.refactor_ok | not) then
+            finding("Deferral of " + name + " not approved: no acceptable refactoring for this change is proposed. " + .reason;
+                    "Propose the refactoring for this change: extract the shared base into the module or file that owns it and apply it to the constructs in this change.")
+          elif (.draft_ok | not) then
+            finding("Deferral of " + name + " not approved: the issue draft is missing or does not name the construct, list the outside dependencies, and describe the refactoring. " + .reason;
+                    "Give an issue draft that names " + name + ", lists the outside dependencies to migrate, and describes the refactoring they will move onto.")
+          elif .verdict != "accept" then
+            finding("Deferral of " + name + " not approved: " + .reason; "Address the reason, or fix it in this change.")
+          else
+            ($new | map(select(.file == $d.file and .construct == $d.construct)) | first | .id) as $id |
+            finding("Refactoring and issue draft for " + name + " approved as " + $id + ". The refactoring is owed in this change.";
+                    "Apply the refactoring in this change, then report it under " + $id + ", with the issue draft redrafted if the fix changed anything. Do not file the issue yet.")
+          end
+        elif ([$ap[].id] | index($d.approval_id)) == null then
+          finding("Deferral of " + name + " rejected: no approval " + .approval_id + " is on record. " + .reason;
+                  "Prove scope creep, propose the refactoring and the issue draft, and get approval first.")
+        elif .issue == "" then
+          if (.fix_ok | not) then
+            finding("Fix for " + name + " under " + .approval_id + " not approved: " + .reason;
+                    "Apply the approved refactoring in this change, then report it under " + .approval_id + ".")
+          elif (.draft_ok | not) then
+            finding("Fix for " + name + " under " + .approval_id + " approved, but the issue draft does not match it. " + .reason;
+                    "Redraft the issue to match the applied fix and report it under " + .approval_id + ".")
+          elif .verdict != "accept" then
+            finding("Fix for " + name + " under " + .approval_id + " not approved: " + .reason; "Address the reason.")
+          else
+            finding("Fix and issue draft for " + name + " under " + .approval_id + " approved. The issue is still owed.";
+                    "File the issue as approved, including the patch of the local fix and the details. Then give " + .approval_id + ", the issue link, and its text.")
+          end
+        elif ([$ap[] | select(.id == $d.approval_id and .fix_confirmed == true)] | length) == 0 then
+          finding("Deferral of " + name + " rejected: the issue was filed before the fix under " + .approval_id + " was approved. " + .reason;
+                  "Apply the refactoring, report it under " + .approval_id + " with no issue, and file only after the fix and draft are approved.")
+        elif (.issue_opened | not) then
+          finding("Deferral of " + name + " rejected: the link Claude gave (" + .issue + ") could not be opened, so the claim is unproven. " + .reason;
+                  "Give a link Codex can open, with the issue text.")
+        elif (.issue_ok | not) then
+          finding("Deferral of " + name + " rejected: the issue at " + .issue + " does not match the approved draft, or lacks the patch and details. " + .reason;
+                  "Edit the issue to match the approved draft and include the patch of the local fix and the details.")
+        elif .verdict != "accept" then
+          finding("Deferral of " + name + " rejected: " + .reason; "Address the reason.")
+        else empty end
+      ]' "$deferral_raw" > "$deferral_findings" 2>/dev/null \
+    || { echo "  deferral pass: could not read the verdicts — handing back to you (see ${codex_log})"; exit 3; }
+  echo "  deferral pass: $(jq 'length' "$deferral_raw") deferral(s) judged, $(jq 'length' <<< "$new") request(s) approved, $(jq 'length' <<< "$confirmed") fix(es) approved, $(jq 'length' "$deferral_findings") still open"
 }
 
 # --- review ---
@@ -368,7 +472,7 @@ echo
 echo "Next steps:"
 echo "  - Fix each finding you agree with, then run this script again (round $((round + 1)))."
 echo "  - To dispute a finding, or to ask how it is triggered, write your reasoning to ${resp_file} and re-run; Codex will reconsider and, if asked, describe the accidental-trigger scenario."
-echo "  - To defer what Touched-Construct Ownership lets you defer, file the issue, then put its link and its text in ${resp_file}. Codex opens the link to check it; a deferral without a link Codex can open is rejected."
+echo "  - To defer, in this order, each in ${resp_file}: prove scope creep (list the dependencies outside this task, with file and line, that the fix would have to change); propose the refactoring for this change and draft the issue; after Codex approves both with an id, apply the local fix and refactor and report it under that id, with no issue; redraft the issue if the fix changed anything, until Codex approves; then file the issue, including the patch and details, and give the id, the issue link, and its text. Codex opens the link to check it."
 echo "  - For a finding whose answer depends on the use-case or product intent, do not fix or dismiss it yourself: describe how it could happen by accident, then create ${ask_marker} and stop to ask the user. Write their decision and the reason in prd/review-exclusions.md, then ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal. The entry has no effect until they do."
 [ "$ledger_unapproved" -eq 1 ] && echo "  - The review-exclusions ledger has unapproved changes. Codex reviewed as if they were absent. Ask the user to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal; never write the approval yourself."
 exit 0
