@@ -186,6 +186,8 @@ The cycle is review → interactive fix → re-review, repeated until Codex is c
 
 **Enabling it.** The loop is *capable* when `codex` and `jq` are installed. Set `review-loop: on | off | auto` in your project overlay (`prd/project.md`) to control it; the default `auto` enables it whenever those tools are present. `web-xp-on` reports the resolved status per project — `enabled`, `off`, or `unavailable`.
 
+**Issue tracker.** Codex vets every deferral against the issue Claude cites, fetched from your tracker. Set `issue-tracker: github | linear` in the project overlay; the default is `github`. See [Issue trackers](tools/code-loop.md#issue-trackers).
+
 ## Architecture
 
 Web XP uses an adapter pattern: one standard, nearly the same interface across agents. Claude uses `/web-xp-check`, Codex uses `web-xp-check` — the behavior and output differ, but the skills are the same.

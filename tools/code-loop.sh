@@ -53,6 +53,8 @@ diff_builder="${script_dir}/review-diff.sh"
 scope_filter="${script_dir}/review-scope.sh"
 # The approval check for the review-exclusions ledger, shared with finish.sh.
 exclusions_lib="${script_dir}/review-exclusions.sh"
+# One fetch script per issue tracker, for the deferral pass.
+trackers_dir="${script_dir}/issue-trackers"
 
 # Optional first argument: the worktree to review. Default is the current
 # directory. Everything below runs relative to it, so the review targets this
@@ -173,9 +175,12 @@ ${names}" < /dev/null 2>&1 | show_codex || naming_rc=$?
 #     constructs in this change; only the other constructs may wait;
 #   - what waits needs an issue, and the reviewer vets that issue's text.
 # The script fetches each cited issue itself, so Claude cannot supply the text.
-# The command that prints an issue is set by the user, outside the worktree, in
-# ${state_dir}/<repo-key>.issue-view ({id} is replaced by the issue reference);
-# without it, GitHub references are fetched with gh. An issue that cannot be
+# It uses the project's tracker, named in prd/project.md as
+# "issue-tracker: <name>" (default github), through the matching fetch script in
+# tools/issue-trackers/. Only a shipped script can be chosen, and each fetches
+# from the tracker itself. For a tracker Web XP does not ship, the user can set a
+# command, outside the worktree, in ${state_dir}/<repo-key>.issue-view ({id} is
+# replaced by the reference); it takes precedence. An issue that cannot be
 # fetched counts as not filed.
 # The script enforces the verdicts: a deferral the reviewer accepts is still
 # rejected when any check failed, a reviewer failure or invalid output hands the
@@ -194,11 +199,20 @@ $(exclusions_diff .)
 
   # Fetch every issue the claims cite: GitHub URLs, #N, and tracker keys
   # such as GAR-56.
-  local key view_cfg view_cmd refs ref text issues=""
+  local key view_cfg view_cmd tracker fetcher="" refs ref text issues=""
   key="$(exclusions_repo_key . 2>/dev/null || true)"
   view_cfg="$(exclusions_state_dir)/${key}.issue-view"
   view_cmd=""
   [ -n "$key" ] && [ -f "$view_cfg" ] && view_cmd="$(head -n 1 "$view_cfg")"
+  if [ -z "$view_cmd" ]; then
+    tracker="$(sed -n 's/^issue-tracker:[[:space:]]*\([^[:space:]]*\).*/\1/p' prd/project.md 2>/dev/null | head -n 1 || true)"
+    tracker="${tracker:-github}"
+    if [[ "$tracker" =~ ^[a-z][a-z0-9-]*$ ]] && [ -f "${trackers_dir}/${tracker}.sh" ]; then
+      fetcher="${trackers_dir}/${tracker}.sh"
+    else
+      echo "  deferral pass: no fetch script for issue tracker '${tracker}'; cited issues count as not filed"
+    fi
+  fi
   refs="$(printf '%s' "$claims" \
     | grep -oE 'https://github\.com/[^[:space:])]+/issues/[0-9]+|#[0-9]+|\b[A-Z][A-Z0-9]+-[0-9]+\b' \
     | sort -u || true)"
@@ -207,9 +221,8 @@ $(exclusions_diff .)
     text=""
     if [ -n "$view_cmd" ]; then
       text="$(bash -c "${view_cmd//\{id\}/$ref}" 2>/dev/null || true)"
-    elif command -v gh >/dev/null 2>&1 && [[ "$ref" =~ ^(#|https://github\.com/) ]]; then
-      text="$(gh issue view "${ref#\#}" --json title,state,body \
-        -q '"Title: \(.title)\nState: \(.state)\n\(.body)"' 2>/dev/null || true)"
+    elif [ -n "$fetcher" ]; then
+      text="$(bash "$fetcher" "$ref" 2>/dev/null || true)"
     fi
     issues="${issues}
 === Issue ${ref} ===

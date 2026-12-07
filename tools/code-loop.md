@@ -184,12 +184,38 @@ so every worktree of a repo shares them:
   ledger version, named by its git blob hash.
 - `<repo-key>.review-exclusions.log` — one line per approval: time, hash,
   worktree.
-- `<repo-key>.issue-view` — you write this: one line, the command that prints an
-  issue, with `{id}` where the reference goes (for example
-  `bash ~/bin/linear-issue {id}`). The deferral pass runs it for each cited
-  reference. Without it, GitHub references (`#N`, issue URLs) are fetched with
-  `gh`; other references count as not filed. It lives outside the worktree so the
-  agent cannot point it at text it wrote.
+- `<repo-key>.issue-view` — optional, for a tracker Web XP does not ship a
+  fetch script for (see [Issue trackers](#issue-trackers)). You write it: one
+  line, the command that prints an issue, with `{id}` where the reference goes.
+  It takes precedence over the project's `issue-tracker`. It lives outside the
+  worktree so the agent cannot point it at text it wrote.
+
+## Issue trackers
+
+The deferral pass fetches every issue Claude cites, so Codex vets the tracker's
+text, not Claude's. Name the project's tracker in the project overlay
+(`prd/project.md`):
+
+```
+issue-tracker: linear
+```
+
+The default is `github`. Web XP ships one fetch script per tracker in
+`tools/issue-trackers/`. Each takes one reference, prints the issue's title,
+state, and body, and exits non-zero when the issue does not exist:
+
+- `github` — `#N` or an issue URL, through `gh issue view`. Needs `gh`, signed
+  in.
+- `linear` — a key such as `ENG-42`, through Linear's API. The API key comes
+  from `LINEAR_API_KEY`, or else from the file named by `LINEAR_API_KEY_FILE`
+  (default `~/.linear-token`).
+
+The overlay can only choose a shipped script, and each fetches from the tracker
+itself, so an agent that edits the line still cannot supply an issue's text. An
+unknown tracker name, a reference the script does not recognize, or an issue it
+cannot fetch counts as not filed. To support another tracker, add a script to
+`tools/issue-trackers/` with the same contract, or set a per-repo command in the
+state directory (above).
 
 ## Stop hook
 

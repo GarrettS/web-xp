@@ -159,6 +159,70 @@ run_loop() {
   assert_output_matches "=== Issue GAR-100 ===.NOT FOUND"
 }
 
+@test "the deferral pass fetches Linear issues through the shipped script when the project names linear" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  printf 'issue-tracker: linear\n' > "$TMP/p/prd/project.md"
+  printf 'Deferred to GAR-99 and GAR-100.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  # A stub curl standing in for Linear's API: GAR-99 exists, others do not.
+  cat > "$TMP/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *GAR-99*) echo '{"data":{"issue":{"identifier":"GAR-99","title":"Decompose render","state":{"name":"Todo"},"description":"Split render into named functions."}}}' ;;
+  *) echo '{"data":{"issue":null}}' ;;
+esac
+EOF
+  chmod +x "$TMP/bin/curl"
+  run_loop LINEAR_API_KEY=test-key
+  [ "$status" -eq 0 ]
+  run cat "$TMP/prompt"
+  assert_output_matches "=== Issue GAR-99 ===.Title: GAR-99 Decompose render.State: Todo.Split render into named functions"
+  assert_output_matches "=== Issue GAR-100 ===.NOT FOUND"
+}
+
+@test "the deferral pass fetches GitHub issues with gh by default" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  printf 'Deferred to #12.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  cat > "$TMP/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+[ "$1 $2 $3" = "issue view 12" ] && printf 'Title: Split the card styles\nState: OPEN\nMove the shared base.\n' && exit 0
+exit 1
+EOF
+  chmod +x "$TMP/bin/gh"
+  run_loop
+  [ "$status" -eq 0 ]
+  run cat "$TMP/prompt"
+  assert_output_matches "=== Issue #12 ===.Title: Split the card styles"
+}
+
+@test "a tracker with no shipped fetch script counts cited issues as not filed" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  printf 'issue-tracker: ../../evil\n' > "$TMP/p/prd/project.md"
+  printf 'Deferred to GAR-99.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  run_loop
+  [ "$status" -eq 0 ]
+  assert_output_matches "no fetch script for issue tracker"
+  run cat "$TMP/prompt"
+  assert_output_matches "=== Issue GAR-99 ===.NOT FOUND"
+}
+
+@test "the Linear fetch script prints nothing and fails for a missing issue or a non-Linear reference" {
+  mkdir -p "$TMP/bin"
+  printf '#!/usr/bin/env bash\necho %s\n' "'{\"data\":{\"issue\":null}}'" > "$TMP/bin/curl"
+  chmod +x "$TMP/bin/curl"
+  run env PATH="$TMP/bin:$PATH" LINEAR_API_KEY=k bash "$REPO_ROOT/tools/issue-trackers/linear.sh" GAR-1
+  [ "$status" -ne 0 ]
+  [ -z "$output" ]
+  run env PATH="$TMP/bin:$PATH" LINEAR_API_KEY=k bash "$REPO_ROOT/tools/issue-trackers/linear.sh" '#12'
+  [ "$status" -ne 0 ]
+  [ -z "$output" ]
+}
+
 @test "invalid deferral verdicts hand the review back" {
   make_repo "$TMP/p"
   make_codex_stub
