@@ -84,6 +84,7 @@ make_codex_stub() {
 #!/usr/bin/env bash
 prompt="${@: -1}"
 printf '%s\n' "$prompt" >> "$CAPTURE"
+printf '%s\n' "${*:1:$#-1}" >> "$CAPTURE.args"
 f="$(printf '%s' "$prompt" | grep -oE 'JSON array to [^ ]+' | head -1 | sed 's/^JSON array to //; s/[.;,]$//')"
 case "$prompt" in
   *"Find every deferral"*) printf '%s\n' "${DEFERRALS:-[]}" > "$f" ;;
@@ -118,7 +119,7 @@ run_loop() {
   make_codex_stub
   printf 'const b = 2;\n' >> "$TMP/p/a.js"
   printf 'Deferring the render refactor to GAR-99.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
-  run_loop DEFERRALS='[{"file":"a.js","line":2,"construct":"render","claim":"Deferring the render refactor","outside_deps":false,"outside_deps_found":"","shared_base":"","shared_base_applied":false,"issue":"GAR-99","issue_ok":true,"verdict":"accept","reason":""}]'
+  run_loop DEFERRALS='[{"file":"a.js","line":2,"construct":"render","claim":"Deferring the render refactor","outside_deps":false,"outside_deps_found":"","shared_base":"","shared_base_applied":false,"issue":"https://example.test/issues/99","issue_opened":true,"issue_ok":true,"verdict":"accept","reason":""}]'
   [ "$status" -eq 0 ]
   assert_output_matches "1 finding"
   assert_output_matches "Deferral of .render. rejected: it has no dependencies outside this task"
@@ -129,7 +130,7 @@ run_loop() {
   make_codex_stub
   printf 'const b = 2;\n' >> "$TMP/p/a.js"
   printf 'Deferring the card styles to GAR-99.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
-  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferring","outside_deps":true,"outside_deps_found":"list.js uses .card","shared_base":"the card base rule","shared_base_applied":false,"issue":"GAR-99","issue_ok":true,"verdict":"reject","reason":"extract it first"}]'
+  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferring","outside_deps":true,"outside_deps_found":"list.js uses .card","shared_base":"the card base rule","shared_base_applied":false,"issue":"https://example.test/issues/99","issue_opened":true,"issue_ok":true,"verdict":"reject","reason":"extract it first"}]'
   [ "$status" -eq 0 ]
   assert_output_matches "dependencies outside this task \\(list.js uses .card\\)"
 }
@@ -139,24 +140,42 @@ run_loop() {
   make_codex_stub
   printf 'const b = 2;\n' >> "$TMP/p/a.js"
   printf 'Deferring the other card users to GAR-99.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
-  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferring","outside_deps":true,"outside_deps_found":"list.js uses .card","shared_base":"the card base rule","shared_base_applied":true,"issue":"GAR-99","issue_ok":true,"verdict":"accept","reason":""}]'
+  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferring","outside_deps":true,"outside_deps_found":"list.js uses .card","shared_base":"the card base rule","shared_base_applied":true,"issue":"https://example.test/issues/99","issue_opened":true,"issue_ok":true,"verdict":"accept","reason":""}]'
   [ "$status" -eq 0 ]
   assert_output_matches "clean"
 }
 
-@test "the deferral pass fetches cited issues with the user's command, not Claude's text" {
+@test "a deferral with no link to the claimed issue is rejected" {
   make_repo "$TMP/p"
   make_codex_stub
   printf 'const b = 2;\n' >> "$TMP/p/a.js"
-  printf 'Deferred to GAR-99 and GAR-100.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
-  key="$(printf '%s' "$TMP/p" | tr '/' '%')"
-  mkdir -p "$WEB_XP_STATE_DIR"
-  printf '[ "{id}" = GAR-99 ] && echo "Decompose render into named functions"\n' > "$WEB_XP_STATE_DIR/$key.issue-view"
+  printf 'Deferred; filed as its own issue.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"filed as its own issue","outside_deps":true,"outside_deps_found":"list.js uses .card","shared_base":"the card base rule","shared_base_applied":true,"issue":"","issue_opened":false,"issue_ok":true,"verdict":"accept","reason":""}]'
+  [ "$status" -eq 0 ]
+  assert_output_matches "Claude gave no link to the issue it claims to have filed"
+}
+
+@test "a deferral whose issue link Codex could not open is rejected even if Codex accepts it" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  printf 'Deferred to https://example.test/issues/9.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferred","outside_deps":true,"outside_deps_found":"list.js uses .card","shared_base":"the card base rule","shared_base_applied":true,"issue":"https://example.test/issues/9","issue_opened":false,"issue_ok":true,"verdict":"accept","reason":""}]'
+  [ "$status" -eq 0 ]
+  assert_output_matches "could not be opened, so the claim is unproven"
+}
+
+@test "only the deferral pass runs Codex with network access" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  printf 'Deferred.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
   run_loop
   [ "$status" -eq 0 ]
+  [ "$(grep -c 'network_access=true' "$TMP/prompt.args")" -eq 1 ]
+  [ "$(wc -l < "$TMP/prompt.args")" -eq 2 ]
   run cat "$TMP/prompt"
-  assert_output_matches "=== Issue GAR-99 ===.Decompose render into named functions"
-  assert_output_matches "=== Issue GAR-100 ===.NOT FOUND"
+  assert_output_matches "Open the link yourself"
 }
 
 @test "invalid deferral verdicts hand the review back" {

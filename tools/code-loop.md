@@ -133,20 +133,22 @@ resolved in one place instead of a side channel:
   construct with dependencies outside this task gets the shared base — shared
   CSS classes, a common helper — extracted into the module or file that owns it,
   applied to the constructs in this change; only the other constructs may move
-  onto it later. File an issue for that remaining work and cite it in the
-  review-responses file.
+  onto it later. File an issue for that remaining work.
+
+  When Claude claims it filed an issue, Claude must prove it: the
+  review-responses file gives the issue's link and its text. No link, no
+  deferral.
 
   Every deferral goes through the **deferral pass**. A separate Codex run reads
   Claude's responses and any unapproved ledger changes, finds each deferral, and
   must return a verdict on it in order: does the construct have dependencies
-  outside this task; if so, is the shared base applied in this change; does the
-  cited issue exist, name the construct, describe the remaining work, and match
-  what Claude says. The script
-  fetches each cited issue from the tracker itself, so Claude cannot supply its
-  text, and an issue it cannot fetch counts as not filed. The script enforces the
-  verdicts: a deferral stands only when all three checks pass and Codex accepts
-  it; every other deferral becomes a finding, and a missing or invalid verdict
-  hands the review back.
+  outside this task; if so, is the shared base applied in this change; did Codex
+  open the issue's link, and does the issue match Claude's text, name the
+  construct, and describe the remaining work. This run has network access so
+  Codex can open the link; the other runs stay offline. A link Codex cannot open
+  leaves the claim unproven. The script enforces the verdicts: a deferral stands
+  only when every check passes and Codex accepts it; every other deferral becomes
+  a finding, and a missing or invalid verdict hands the review back.
 - **Settled decisions.** A finding whose answer depends on the use-case or
   product intent is for the user to decide, not either agent. Record the decision
   and its reason in `prd/review-exclusions.md`, then ask the user to run
@@ -184,12 +186,6 @@ so every worktree of a repo shares them:
   ledger version, named by its git blob hash.
 - `<repo-key>.review-exclusions.log` — one line per approval: time, hash,
   worktree.
-- `<repo-key>.issue-view` — you write this: one line, the command that prints an
-  issue, with `{id}` where the reference goes (for example
-  `bash ~/bin/linear-issue {id}`). The deferral pass runs it for each cited
-  reference. Without it, GitHub references (`#N`, issue URLs) are fetched with
-  `gh`; other references count as not filed. It lives outside the worktree so the
-  agent cannot point it at text it wrote.
 
 ## Stop hook
 
@@ -288,6 +284,10 @@ fixer locates references by name.
   `WEB_XP_STATE_DIR`, add matching rules for it.
 - **Only the general pass reads the exclusions ledger.** A class-name decision
   cannot yet be excluded; the naming pass still flags it.
+- **The deferral pass has network access.** Codex needs it to open the link
+  Claude gives as proof of a filed issue. An issue behind a login Codex does not
+  have cannot be opened, so a deferral citing it is rejected; Claude must give a
+  link Codex can open.
 - **The reviewer runs with `-s workspace-write`** so it can write its findings
   file, which also lets it modify the checkout; a read-only sandbox with
   output captured through the CLI is tracked as separate hardening. The sandbox

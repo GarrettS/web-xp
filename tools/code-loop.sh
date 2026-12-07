@@ -171,12 +171,13 @@ ${names}" < /dev/null 2>&1 | show_codex || naming_rc=$?
 #   - a construct with dependencies outside this task: the shared base is
 #     extracted into the module or file that owns it and applied to the
 #     constructs in this change; only the other constructs may wait;
-#   - what waits needs an issue, and the reviewer vets that issue's text.
-# The script fetches each cited issue itself, so Claude cannot supply the text.
-# The command that prints an issue is set by the user, outside the worktree, in
-# ${state_dir}/<repo-key>.issue-view ({id} is replaced by the issue reference);
-# without it, GitHub references are fetched with gh. An issue that cannot be
-# fetched counts as not filed.
+#   - what waits needs an issue. When Claude claims it filed one, Claude must
+#     prove it: the responses give the issue's link and its text. The reviewer
+#     opens the link and checks the issue exists, matches that text, names the
+#     construct, and describes the remaining work. No link, a link the reviewer
+#     cannot open, or an issue that does not match fails the deferral.
+# This pass runs Codex with network access so it can open the link; the other
+# passes stay offline.
 # The script enforces the verdicts: a deferral the reviewer accepts is still
 # rejected when any check failed, a reviewer failure or invalid output hands the
 # review back, and every rejected deferral becomes a finding.
@@ -192,44 +193,16 @@ $(exclusions_diff .)
 "
   [ -n "$claims" ] || { echo "  deferral pass: no responses or unapproved ledger changes"; return 0; }
 
-  # Fetch every issue the claims cite: GitHub URLs, #N, and tracker keys
-  # such as GAR-56.
-  local key view_cfg view_cmd refs ref text issues=""
-  key="$(exclusions_repo_key . 2>/dev/null || true)"
-  view_cfg="$(exclusions_state_dir)/${key}.issue-view"
-  view_cmd=""
-  [ -n "$key" ] && [ -f "$view_cfg" ] && view_cmd="$(head -n 1 "$view_cfg")"
-  refs="$(printf '%s' "$claims" \
-    | grep -oE 'https://github\.com/[^[:space:])]+/issues/[0-9]+|#[0-9]+|\b[A-Z][A-Z0-9]+-[0-9]+\b' \
-    | sort -u || true)"
-  while IFS= read -r ref; do
-    [ -n "$ref" ] || continue
-    text=""
-    if [ -n "$view_cmd" ]; then
-      text="$(bash -c "${view_cmd//\{id\}/$ref}" 2>/dev/null || true)"
-    elif command -v gh >/dev/null 2>&1 && [[ "$ref" =~ ^(#|https://github\.com/) ]]; then
-      text="$(gh issue view "${ref#\#}" --json title,state,body \
-        -q '"Title: \(.title)\nState: \(.state)\n\(.body)"' 2>/dev/null || true)"
-    fi
-    issues="${issues}
-=== Issue ${ref} ===
-${text:-NOT FOUND: the tracker returned nothing for this reference. Treat it as not filed.}
-"
-  done <<< "$refs"
-  [ -n "$issues" ] || issues="(No issue reference was cited.)"
-
   : > "$deferral_raw"
   local deferral_rc=0
   [ "$verbose" = "1" ] && echo "  ── Codex · deferral pass ──"
-  codex exec --skip-git-repo-check -s workspace-write "Read the section Touched-Construct Ownership in ${standard}. Below are Claude's statements about findings it has not fixed. Find every deferral in them: each place Claude leaves a finding or a nonconforming construct unfixed and says it is, or will be, handled later or elsewhere — deferred, pre-existing, out of scope, filed, a follow-up, a separate issue. Read the construct in the working tree. Judge each deferral in this order:
+  codex exec --skip-git-repo-check -s workspace-write -c sandbox_workspace_write.network_access=true "Read the section Touched-Construct Ownership in ${standard}. Below are Claude's statements about findings it has not fixed. Find every deferral in them: each place Claude leaves a finding or a nonconforming construct unfixed and says it is, or will be, handled later or elsewhere — deferred, pre-existing, out of scope, filed, a follow-up, a separate issue. Read the construct in the working tree. Judge each deferral in this order:
 - outside_deps: does the construct have dependencies outside this task — code outside this change that the fix would have to change? List them in outside_deps_found, or leave it empty. If there are none, the deferral is invalid: the construct must be brought into conformance in this change. Push back: say what to fix here.
 - shared_base_applied: if it has dependencies outside this task, has the shared base been extracted into the module or file that owns it and applied to the constructs in the current change? If not, the deferral is invalid. Only the other constructs may be left to move onto it later.
-- issue_ok: the work that is left must be recorded in an issue. The texts of the cited issues, fetched from the tracker by the review script, are below; Claude did not supply them. The issue must exist, name the construct, describe the remaining work, and match what Claude says about it. A reference marked NOT FOUND is not filed.
-Write ONLY a JSON array to ${deferral_raw}, one element per deferral: {\"file\":\"\",\"line\":0,\"construct\":\"\",\"claim\":\"Claude's words\",\"outside_deps\":false,\"outside_deps_found\":\"\",\"shared_base\":\"the shared base, or empty\",\"shared_base_applied\":false,\"issue\":\"the reference as cited, or empty\",\"issue_ok\":false,\"verdict\":\"accept\" or \"reject\",\"reason\":\"\"}. Use [] only when there is no deferral. Put nothing else in that file.
+- issue_opened and issue_ok: the work that is left must be recorded in an issue, and Claude must prove it filed it. Claude's statement must give the issue's link and the issue's text. Open the link yourself; you have network access for this. Set issue_opened true only if you opened the link and read the issue there. Set issue_ok true only if the issue exists, matches the text Claude gave, names the construct, and describes the remaining work. No link, a link you cannot open, or an issue that does not match: both stay false as applicable, and the deferral is invalid. Never take Claude's text as proof on its own.
+Write ONLY a JSON array to ${deferral_raw}, one element per deferral: {\"file\":\"\",\"line\":0,\"construct\":\"\",\"claim\":\"Claude's words\",\"outside_deps\":false,\"outside_deps_found\":\"\",\"shared_base\":\"the shared base, or empty\",\"shared_base_applied\":false,\"issue\":\"the link Claude gave, or empty\",\"issue_opened\":false,\"issue_ok\":false,\"verdict\":\"accept\" or \"reject\",\"reason\":\"\"}. Use [] only when there is no deferral. Put nothing else in that file.
 
-${claims}
-Issues fetched from the tracker:
-${issues}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
+${claims}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
   if [ "$deferral_rc" -ne 0 ]; then
     echo "  deferral pass: reviewer did not complete (exit ${deferral_rc}) — handing back to you (see ${codex_log})"
     exit 3
@@ -238,23 +211,25 @@ ${issues}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
       (.file | type == "string") and (.line | type == "number") and
       (.construct | type == "string") and (.claim | type == "string") and
       (.outside_deps | type == "boolean") and (.outside_deps_found | type == "string") and (.shared_base_applied | type == "boolean") and
-      (.issue | type == "string") and (.issue_ok | type == "boolean") and
+      (.issue | type == "string") and (.issue_opened | type == "boolean") and (.issue_ok | type == "boolean") and
       (.verdict | type == "string") and (.reason | type == "string"))' "$deferral_raw" >/dev/null 2>&1 \
     || { echo "  deferral pass: reviewer did not return valid verdicts — handing back to you (see ${codex_log})"; exit 3; }
   # A deferral stands only when the construct has dependencies outside this
-  # task, the shared base is applied in this change, the issue checks out, and
-  # the reviewer accepted it.
-  jq '[.[] | select((.outside_deps and .shared_base_applied and .issue_ok and .verdict == "accept") | not) | {
+  # task, the shared base is applied in this change, the reviewer opened the
+  # issue and it checks out, and the reviewer accepted it.
+  jq '[.[] | select((.outside_deps and .shared_base_applied and .issue_opened and .issue_ok and .verdict == "accept") | not) | {
         file, line,
         rule: "Touched-Construct Ownership — deferral rejected",
         problem: ("Deferral of `" + .construct + "` rejected: " +
           (if (.outside_deps | not) then "it has no dependencies outside this task, so it is brought into conformance in this change. "
            elif (.shared_base_applied | not) then "it has dependencies outside this task (" + .outside_deps_found + "), and the shared base (" + .shared_base + ") is not yet extracted and applied to the constructs in this change. "
-           elif (.issue_ok | not) then "the cited issue (" + (if .issue == "" then "none" else .issue end) + ") does not exist or does not record the remaining work. "
+           elif (.issue == "") then "Claude gave no link to the issue it claims to have filed, so the claim is unproven. "
+           elif (.issue_opened | not) then "the link Claude gave (" + .issue + ") could not be opened, so the claim is unproven. "
+           elif (.issue_ok | not) then "the issue at " + .issue + " does not match Claude'"'"'s text or does not record the remaining work. "
            else "" end) + .reason),
         fix: (if (.outside_deps | not) then "Fix `" + .construct + "` in this change, and withdraw the deferral."
               elif (.shared_base_applied | not) then "Extract " + .shared_base + " into the module or file that owns it and apply it to the constructs in this change; defer only the others."
-              else "File an issue that names `" + .construct + "` and describes the remaining work, and cite it; or fix it in this change." end),
+              else "Prove the issue: put its link and its text in the review-responses file, at a link Codex can open, naming `" + .construct + "` and describing the remaining work; or fix it in this change." end),
         trigger: ""
       }]' "$deferral_raw" > "$deferral_findings" 2>/dev/null \
     || { echo "  deferral pass: could not read the verdicts — handing back to you (see ${codex_log})"; exit 3; }
@@ -393,6 +368,7 @@ echo
 echo "Next steps:"
 echo "  - Fix each finding you agree with, then run this script again (round $((round + 1)))."
 echo "  - To dispute a finding, or to ask how it is triggered, write your reasoning to ${resp_file} and re-run; Codex will reconsider and, if asked, describe the accidental-trigger scenario."
+echo "  - To defer what Touched-Construct Ownership lets you defer, file the issue, then put its link and its text in ${resp_file}. Codex opens the link to check it; a deferral without a link Codex can open is rejected."
 echo "  - For a finding whose answer depends on the use-case or product intent, do not fix or dismiss it yourself: describe how it could happen by accident, then create ${ask_marker} and stop to ask the user. Write their decision and the reason in prd/review-exclusions.md, then ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal. The entry has no effect until they do."
 [ "$ledger_unapproved" -eq 1 ] && echo "  - The review-exclusions ledger has unapproved changes. Codex reviewed as if they were absent. Ask the user to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal; never write the approval yourself."
 exit 0
