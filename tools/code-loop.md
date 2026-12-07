@@ -127,26 +127,44 @@ resolved in one place instead of a side channel:
   next round feeds it to Codex, which either withdraws the finding or — if you
   asked how it is reached — fills in the finding's `trigger` field with a
   concrete accidental scenario so you can judge it.
-- **Defer only what Touched-Construct Ownership allows.** A touched construct
-  with no dependencies outside this task — no code outside the change that the
-  fix would have to change — is brought into conformance in this change. A
-  construct with dependencies outside this task gets the shared base — shared
-  CSS classes, a common helper — extracted into the module or file that owns it,
-  applied to the constructs in this change; only the other constructs may move
-  onto it later. File an issue for that remaining work and cite it in the
-  review-responses file.
+- **Refactor, or prove the scope is larger.** When Codex flags a touched
+  construct, Claude refactors it in this change, or proves to Codex that the
+  refactor would propagate changes outside the scope of this task. A touched
+  construct with no dependencies outside this task — no code outside the change
+  that the fix would have to change — is brought into conformance in this change.
+  Filing a bug never removes the duty to refactor now. A deferral goes through
+  these steps, in order, each written in the review-responses file, and each
+  waits for Codex's approval before the next:
+  1. **Prove scope creep, and nothing else.** List the dependencies outside this
+     task, with file and line, that the fix would have to change. Codex checks
+     each one in the working tree. With none, the construct is fixed in this
+     change. A refactoring or draft given before this step is approved is
+     rejected. On approval, the script records the deferral with an id (`D1`,
+     `D2`, ...) in the state directory, where Claude cannot create one.
+  2. **Propose the refactoring and draft the issue,** under the id. The
+     refactoring is what this change can do: the shared base extracted into the
+     module or file that owns it, applied to the constructs in this change, so
+     the outside dependencies can move onto it. The draft names the construct,
+     lists the outside dependencies to migrate, and describes the refactoring.
+  3. **Get approval for both.**
+  4. **Apply the local fix and refactor.** Report it under the id, with no
+     issue.
+  5. **Get approval for the applied fix.**
+  6. **Redraft the issue if the fix changed anything,** until Codex approves the
+     draft. The script records the approved fix and final draft.
+  7. **File the issue, including the patch and details.** Give the id, the
+     issue's link, and its text.
 
-  Every deferral goes through the **deferral pass**. A separate Codex run reads
-  Claude's responses and any unapproved ledger changes, finds each deferral, and
-  must return a verdict on it in order: does the construct have dependencies
-  outside this task; if so, is the shared base applied in this change; does the
-  cited issue exist, name the construct, describe the remaining work, and match
-  what Claude says. The script
-  fetches each cited issue from the tracker itself, so Claude cannot supply its
-  text, and an issue it cannot fetch counts as not filed. The script enforces the
-  verdicts: a deferral stands only when all three checks pass and Codex accepts
-  it; every other deferral becomes a finding, and a missing or invalid verdict
-  hands the review back.
+  Every deferral goes through the **deferral pass**, a separate Codex run over
+  Claude's responses and any unapproved ledger changes. It has network access so
+  Codex can open the issue's link; the other runs stay offline. The script
+  decides each deferral's step from its own record, not from Claude's text, and
+  enforces the order: a draft before step 1 is approved, an issue filed before
+  step 6, an id not on record, a link Codex cannot open, or an issue that does
+  not match the approved draft or lacks the patch and details fails the
+  deferral. Every deferral short of a proven issue stays a finding, so the loop
+  cannot come back clean in between. A missing or invalid verdict hands the
+  review back.
 - **Settled decisions.** A finding whose answer depends on the use-case or
   product intent is for the user to decide, not either agent. Record the decision
   and its reason in `prd/review-exclusions.md`, then ask the user to run
@@ -184,12 +202,11 @@ so every worktree of a repo shares them:
   ledger version, named by its git blob hash.
 - `<repo-key>.review-exclusions.log` — one line per approval: time, hash,
   worktree.
-- `<repo-key>.issue-view` — you write this: one line, the command that prints an
-  issue, with `{id}` where the reference goes (for example
-  `bash ~/bin/linear-issue {id}`). The deferral pass runs it for each cited
-  reference. Without it, GitHub references (`#N`, issue URLs) are fetched with
-  `gh`; other references count as not filed. It lives outside the worktree so the
-  agent cannot point it at text it wrote.
+- `<worktree-key>.deferral-approvals.json` — the deferrals Codex approved
+  in that worktree, with each approved step: the scope (id, file, construct, the
+  outside dependencies), the refactoring and issue draft, and the applied fix
+  and final draft, each with its time. Written only by the deferral pass.
+  `worktree-key` is the worktree's path with `/` replaced by `%`.
 
 ## Stop hook
 
@@ -288,6 +305,10 @@ fixer locates references by name.
   `WEB_XP_STATE_DIR`, add matching rules for it.
 - **Only the general pass reads the exclusions ledger.** A class-name decision
   cannot yet be excluded; the naming pass still flags it.
+- **The deferral pass has network access.** Codex needs it to open the link
+  Claude gives as proof of a filed issue. An issue behind a login Codex does not
+  have cannot be opened, so a deferral citing it is rejected; Claude must give a
+  link Codex can open.
 - **The reviewer runs with `-s workspace-write`** so it can write its findings
   file, which also lets it modify the checkout; a read-only sandbox with
   output captured through the CLI is tracked as separate hardening. The sandbox
