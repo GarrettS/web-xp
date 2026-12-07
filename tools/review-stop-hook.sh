@@ -104,7 +104,7 @@ if [ "$blocks" -ge 3 ]; then
     handoff="Codex did not come back clean after 3 review rounds on this change, so the gate is handing off rather than looping further. Open findings from the last run:
 ${remaining}
 
-Decide each one with the user: fix it, or record it in prd/review-exclusions.md if it is out of scope. The gate reviews again on the next turn."
+Decide each one with the user: fix it, or, if the user decides it is out of scope, write their decision in prd/review-exclusions.md and ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal. The gate reviews again on the next turn."
     jq -n --arg m "$handoff" '{systemMessage:$m}'
   fi
   exit 0
@@ -148,7 +148,7 @@ else
   reason="Codex reviewed ${wt} and reported ${count} finding(s). The change is NOT approved, and you cannot finish until Codex returns clean. Findings:
 ${findings_list}
 
-Fix the ones you agree with, then try to finish again — the gate re-runs Codex. For a finding whose answer depends on the use-case or product intent, record the user's decision in prd/review-exclusions.md (Codex reads it on the next run). Editing the review state files does not bypass the gate; it runs Codex fresh every time."
+Fix the ones you agree with, then try to finish again — the gate re-runs Codex. For a finding whose answer depends on the use-case or product intent, write the user's decision in prd/review-exclusions.md and ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal; Codex treats the entry as a decision only once they approve it. Editing the review state files does not bypass the gate; it runs Codex fresh every time."
 fi
 
 jq -n --arg r "$reason" '{decision:"block", reason:$r}'

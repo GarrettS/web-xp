@@ -129,14 +129,28 @@ resolved in one place instead of a side channel:
   concrete accidental scenario so you can judge it.
 - **Defer a propagating gap.** A conformance gap whose fix would reach beyond the
   touched construct — into other constructs, or a larger refactor — is not forced
-  into this change. Note it in the review-responses file so the loop stops
-  raising it, and file it as a separate issue, or split a whole propagating tier
-  into its own commit or branch.
+  into this change. File it as a separate issue, then note the deferral and the
+  issue's link or identifier in the review-responses file, or split a whole
+  propagating tier into its own commit or branch. Codex accepts a deferral only
+  when:
+  - the fix reaches beyond the construct. A construct with one caller, or a fix
+    that is an extraction within its own file, is not deferrable;
+  - for a construct that shares a base with others, the shared base is
+    extracted and applied to the constructs in this change; only the others are
+    deferred;
+  - the issue is cited and, where Codex can read it, names the construct and
+    describes the work.
 - **Settled decisions.** A finding whose answer depends on the use-case or
   product intent is for the user to decide, not either agent. Record the decision
-  and its reason in `prd/review-exclusions.md`. The loop feeds that ledger to
-  Codex on every run, so a closed question is not re-raised. (Only the general
-  pass reads the ledger today; see [Limitations](#limitations).)
+  and its reason in `prd/review-exclusions.md`, then ask the user to run
+  `~/.web-xp/bin/web-xp-approve-exclusions` in their own terminal. It shows what
+  changed since the last approval and asks. The loop feeds the ledger to Codex on
+  every run, so a closed question is not re-raised, but only an approved version
+  counts as decisions: changes made since the last approval go to Codex marked
+  as not decisions, and `finish.sh` will not merge a ledger change the user has
+  not approved. The agent can write the ledger; without the approval, one false
+  entry would switch off review of the code it names. (Only the general pass
+  reads the ledger today; see [Limitations](#limitations).)
 - **Stop to ask the user.** When a finding needs the user, create
   `<git-dir>/.web-xp-review-ask-user`. The Stop hook then lets the turn end so
   Claude can ask, instead of blocking until Codex is clean.
@@ -154,6 +168,15 @@ committed):
 - `.web-xp-review-ask-user` — the marker that lets the turn end to ask the user.
 - `.web-xp-codex-last.log` — Codex's streamed reasoning, kept off-screen;
   consulted only when a pass returns invalid output.
+
+Ledger approvals are kept outside the worktree, in the state directory
+(`${WEB_XP_STATE_DIR:-~/.web-xp/state}`), keyed by the repo's main worktree path
+so every worktree of a repo shares them:
+
+- `<repo-key>.review-exclusions.approved/<hash>.md` — one copy of each approved
+  ledger version, named by its git blob hash.
+- `<repo-key>.review-exclusions.log` — one line per approval: time, hash,
+  worktree.
 
 ## Stop hook
 
@@ -240,6 +263,16 @@ fixer locates references by name.
 - **The naming extractor is text, not a parser** — it over-extracts at the
   margins (harmless; the judge filters) and does not see class names built by
   string concatenation.
+- **Ledger approval is a barrier, not proof.** On one machine an agent running
+  as the user with full shell access can write anything the user can.
+  `install.sh` adds rules to `~/.claude/settings.json` that block the direct
+  routes in every permission mode, including auto mode: a deny rule for edits
+  under `~/.web-xp/state` and for running `web-xp-approve-exclusions`, and an
+  auto-mode soft-deny entry so the classifier blocks indirect writes (`cp`, `mv`,
+  a script). The approval command's terminal check only stops an accidental run;
+  `script` can fake a terminal. A forged approval still leaves a log line and a
+  transcript record. The rules name the default state directory; if you set
+  `WEB_XP_STATE_DIR`, add matching rules for it.
 - **Only the general pass reads the exclusions ledger.** A class-name decision
   cannot yet be excluded; the naming pass still flags it.
 - **The reviewer runs with `-s workspace-write`** so it can write its findings

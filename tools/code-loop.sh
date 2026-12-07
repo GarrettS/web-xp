@@ -51,6 +51,8 @@ shopt -s nocasematch
 script_dir="$(cd "${0%/*}" 2>/dev/null && pwd)"
 diff_builder="${script_dir}/review-diff.sh"
 scope_filter="${script_dir}/review-scope.sh"
+# The approval check for the review-exclusions ledger, shared with finish.sh.
+exclusions_lib="${script_dir}/review-exclusions.sh"
 
 # Optional first argument: the worktree to review. Default is the current
 # directory. Everything below runs relative to it, so the review targets this
@@ -84,6 +86,9 @@ for tool in git jq codex; do
 done
 [ -f "$standard" ] || { echo "standard not found: $standard (run install.sh)"; exit 2; }
 [ -f "$diff_builder" ] || { echo "missing change-set builder: $diff_builder (reinstall)"; exit 2; }
+[ -f "$exclusions_lib" ] || { echo "missing exclusions check: $exclusions_lib (reinstall)"; exit 2; }
+# shellcheck source=review-exclusions.sh
+. "$exclusions_lib"
 git rev-parse --verify HEAD >/dev/null 2>&1 || { echo "no commit to diff against (HEAD is unborn)"; exit 2; }
 
 # A usable result is a JSON array whose every element carries the five fields
@@ -215,22 +220,31 @@ touched_files="$(printf '%s' "$touched_files" | sort -u)"
 
 # Discussion context fed to Codex alongside the change:
 #   - the maintainer's settled decisions (prd/review-exclusions.md), so Codex
-#     stops re-raising questions the user has already closed;
+#     stops re-raising questions the user has already closed. Only a version the
+#     maintainer approved counts as decisions; changes the agent made since go in
+#     marked as not decisions (review-exclusions.sh);
 #   - Claude's responses to the last round's findings (resp_file), so a dispute
 #     or a request to explain a trigger is answered inside the loop, not through
-#     a side channel.
+#     a side channel. A deferral there is accepted only when it meets the
+#     conditions in Touched-Construct Ownership.
 context=""
-if [ -f prd/review-exclusions.md ]; then
-  echo "  feeding Codex the maintainer's review-exclusions ledger"
+ledger_unapproved=0
+if [ -f "$exclusions_ledger" ]; then
+  if exclusions_is_approved .; then
+    echo "  feeding Codex the maintainer's approved review-exclusions ledger"
+  else
+    ledger_unapproved=1
+    echo "  the review-exclusions ledger has changes the maintainer has not approved; Codex sees them as not decisions"
+  fi
   context="${context}
-The maintainer has decided the following are out of scope and must NOT be flagged (each with its reason). Do not raise these again:
-$(cat prd/review-exclusions.md)
+$(exclusions_context .)
 "
 fi
 if [ -f "$resp_file" ]; then
   echo "  feeding Codex Claude's responses from the last round"
   context="${context}
 In a prior round you raised findings. Claude has responded below. Re-review the current change accordingly: if you accept a response, do not re-raise that finding; if you still disagree, raise it again and address Claude's point; if Claude asks how a problem is reached, put a concrete accidental-trigger scenario in that finding's \"trigger\" field.
+When a response defers a finding to a separate issue, accept the deferral only when all of these hold; otherwise raise the finding again and say which condition fails. The fix must reach beyond the touched construct: check the construct's callers and users in the working tree; a construct with one caller, or a fix that is an extraction within its own file, is not deferrable. If the construct shares a base with others, the shared base must be extracted into the module or file that owns it and applied to the constructs in this change; only the other constructs may be deferred. The response must cite the issue by link or identifier; if you can read the issue (for example with gh issue view), read it and confirm it names the construct and describes the work.
 $(cat "$resp_file")
 "
 fi
@@ -268,6 +282,7 @@ echo "$count"     > "$findings_file"  2>/dev/null || true
 if [ "$count" -eq 0 ]; then
   echo "── Codex round ${round} response: clean — no findings ──"
   echo "Codex is satisfied. If you are confident the work meets the requirement, present it to the user."
+  [ "$ledger_unapproved" -eq 1 ] && echo "The review-exclusions ledger has unapproved changes; finish.sh will not merge them. Show the user the ledger change and ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal; never write the approval yourself."
   exit 0
 fi
 
@@ -278,5 +293,6 @@ echo
 echo "Next steps:"
 echo "  - Fix each finding you agree with, then run this script again (round $((round + 1)))."
 echo "  - To dispute a finding, or to ask how it is triggered, write your reasoning to ${resp_file} and re-run; Codex will reconsider and, if asked, describe the accidental-trigger scenario."
-echo "  - For a finding whose answer depends on the use-case or product intent, do not fix or dismiss it yourself: describe how it could happen by accident, then create ${ask_marker} and stop to ask the user. Record their decision and the reason in prd/review-exclusions.md."
+echo "  - For a finding whose answer depends on the use-case or product intent, do not fix or dismiss it yourself: describe how it could happen by accident, then create ${ask_marker} and stop to ask the user. Write their decision and the reason in prd/review-exclusions.md, then ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal. The entry has no effect until they do."
+[ "$ledger_unapproved" -eq 1 ] && echo "  - The review-exclusions ledger has unapproved changes. Codex reviewed as if they were absent. Ask the user to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal; never write the approval yourself."
 exit 0

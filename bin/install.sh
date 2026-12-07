@@ -290,6 +290,49 @@ register_gate_hook() {
 
 register_gate_hook
 
+# --- Permission rules: keep the agent from approving its own exclusions ---
+# The code-loop trusts a review-exclusions ledger only in a version the user
+# approved with web-xp-approve-exclusions; approved copies live under
+# ~/.web-xp/state, outside the worktree. These rules stop the agent from running
+# that command or writing into that folder. Deny rules apply in every permission
+# mode. A Bash deny rule matches command text only, so the soft-deny entry asks
+# the auto-mode classifier to block indirect writes (cp, mv, python). "$defaults"
+# keeps the built-in soft-deny list. Idempotent: each rule is added once.
+STATE_EDIT_DENY="Edit(~/.web-xp/state/**)"
+APPROVE_BASH_DENY="Bash(*web-xp-approve-exclusions*)"
+APPROVE_SOFT_DENY="Writing, copying, moving, or deleting files in ~/.web-xp/state, or running web-xp-approve-exclusions: only the user approves review exclusions"
+
+register_permission_rules() {
+  local settings="$CLAUDE_SETTINGS" tmp
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "note: jq not found — add the exclusions permission rules to ${settings} by hand (see tools/code-loop.md)."
+    return 0
+  fi
+  mkdir -p "$(dirname "$settings")"
+  [ -f "$settings" ] || printf '{}\n' > "$settings"
+  tmp="$(mktemp)"
+  if jq --arg e "$STATE_EDIT_DENY" --arg b "$APPROVE_BASH_DENY" --arg s "$APPROVE_SOFT_DENY" '
+      def add($x): if index($x) then . else . + [$x] end;
+      .permissions.deny = ((.permissions.deny // []) | add($e) | add($b))
+      | .autoMode.soft_deny = ((.autoMode.soft_deny // ["$defaults"]) | add($s))
+    ' "$settings" > "$tmp"; then
+    if cmp -s "$tmp" "$settings"; then
+      rm -f "$tmp"
+      echo "Exclusions permission rules already present in ${settings}"
+      return 0
+    fi
+    cp "$settings" "${settings}.web-xp-backup"
+    mv "$tmp" "$settings"
+    echo "Added the exclusions permission rules to ${settings} (backup: ${settings}.web-xp-backup)"
+  else
+    rm -f "$tmp"
+    echo "warning: could not add the exclusions permission rules to ${settings}; add them by hand (see tools/code-loop.md)." >&2
+  fi
+  return 0
+}
+
+register_permission_rules
+
 # Report whether the loop can actually run, so a fresh install is not a mystery.
 if command -v codex >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
   echo "Review Workflow Loop: active (codex and jq found)."

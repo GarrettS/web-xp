@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+#
+# web-xp-approve-exclusions — approve the current review-exclusions ledger.
+#
+# The code-loop gives the reviewer prd/review-exclusions.md as the maintainer's
+# decisions only when the maintainer has approved that version. This shows what
+# changed since the last approval, asks, and on yes saves the approved copy
+# outside the worktree (see tools/review-exclusions.sh).
+#
+# Usage, in your own terminal:
+#   ~/.web-xp/bin/web-xp-approve-exclusions [worktree]
+# With no argument it approves the ledger in the worktree you run it from.
+#
+# It refuses to run without a terminal, so an agent's shell does not run it by
+# accident. That check is not a barrier; the permission rules install.sh adds
+# are what block an agent from running this or writing the approval itself.
+#
+set -euo pipefail
+
+lib="$(cd "${0%/*}/../tools" 2>/dev/null && pwd)/review-exclusions.sh"
+[ -f "$lib" ] || { echo "web-xp-approve-exclusions: missing ${lib} (reinstall)" >&2; exit 2; }
+# shellcheck source=../tools/review-exclusions.sh
+. "$lib"
+
+if [ ! -t 0 ] || [ ! -t 1 ]; then
+  echo "web-xp-approve-exclusions: run this yourself, in your own terminal. An agent must not approve its own exclusions." >&2
+  exit 2
+fi
+
+want="${1:-$PWD}"
+top="$(git -C "$want" rev-parse --show-toplevel 2>/dev/null)" \
+  || { echo "web-xp-approve-exclusions: not inside a git worktree: ${want}" >&2; exit 2; }
+[ -f "${top}/${exclusions_ledger}" ] \
+  || { echo "web-xp-approve-exclusions: no ${exclusions_ledger} in ${top}" >&2; exit 2; }
+
+if exclusions_is_approved "$top"; then
+  echo "This version of ${exclusions_ledger} is already approved."
+  exit 0
+fi
+
+echo "Changes to ${top}/${exclusions_ledger} since the last approval:"
+echo
+exclusions_diff "$top"
+echo
+echo "Approve only entries that record your own decision. The reviewer will not flag anything they cover."
+read -r -p "Approve these exclusions? [y/N] " answer
+case "$answer" in
+  y|Y|yes|YES) ;;
+  *) echo "Not approved."; exit 1 ;;
+esac
+
+exclusions_record_approval "$top"
+echo "Approved. Logged in $(exclusions_log "$top")"

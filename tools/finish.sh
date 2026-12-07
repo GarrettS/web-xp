@@ -17,9 +17,16 @@
 # It refuses rather than risk losing work, and never uses --force. It stops if the
 # worktree has uncommitted changes, if the default-branch checkout is not clean,
 # or if the default branch cannot fast-forward to the task branch (they diverged —
-# reconcile first).
+# reconcile first). It also stops if the branch changes the review-exclusions
+# ledger and the user has not approved that version (review-exclusions.sh).
 #
 set -uo pipefail
+
+# The approval check for the review-exclusions ledger, shared with code-loop.sh.
+exclusions_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/review-exclusions.sh"
+[ -f "$exclusions_lib" ] || { echo "finish: missing ${exclusions_lib} (reinstall)"; exit 2; }
+# shellcheck source=review-exclusions.sh
+. "$exclusions_lib"
 
 # The worktree to finish: the argument, or the current directory.
 want="${1:-$PWD}"
@@ -45,6 +52,19 @@ fi
 # only, and discards nothing.
 if ! { git -C "$target" diff --quiet && git -C "$target" diff --cached --quiet; }; then
   echo "finish: ${target} has uncommitted changes; commit or discard them first"
+  exit 2
+fi
+
+# A ledger change merges only once the user has approved that version. The
+# agent can write the ledger, and the reviewer obeys it, so an unapproved entry
+# would let the agent switch off review of its own code. A branch that leaves the
+# ledger alone, or deletes it, needs no approval.
+if ! git -C "$target" diff --quiet "${default}...HEAD" -- "$exclusions_ledger" 2>/dev/null \
+  && [ -f "${target}/${exclusions_ledger}" ] \
+  && ! exclusions_is_approved "$target"; then
+  echo "finish: ${branch} changes ${exclusions_ledger}, and the user has not approved that version."
+  echo "Show the user the change (git -C ${target} diff ${default}...HEAD -- ${exclusions_ledger})"
+  echo "and ask them to run ~/.web-xp/bin/web-xp-approve-exclusions ${target} in their own terminal, then re-run."
   exit 2
 fi
 

@@ -124,7 +124,8 @@ hash.
      review-responses file; Codex reconsiders next round;
    - if the answer depends on the use-case or product intent — describes how the
      problem could happen by accident, stops, and asks the user; the decision is
-     recorded in `prd/review-exclusions.md`.
+     recorded in `prd/review-exclusions.md`, and the user approves it with
+     `web-xp-approve-exclusions`.
 4. Re-runs the loop and repeats the handling until Codex returns no findings.
 5. Presents only when Codex is clean and Claude is confident the work meets the
    requirement. Otherwise stops and asks the user.
@@ -170,7 +171,9 @@ and with the user, runs inside the loop:
   answered in the loop, not through a side channel.
 - **Exclusions ledger** (`prd/review-exclusions.md`): the user's settled
   out-of-scope decisions, with reasons. Fed to Codex every run, so a question
-  the user has already closed is not re-raised.
+  the user has already closed is not re-raised. The agent can write the file, so
+  only a version the user approved counts as decisions; unapproved changes go to
+  Codex marked as not decisions, and `finish.sh` will not merge them.
 - **Trigger field** (per finding): Codex fills in a concrete accidental-trigger
   scenario so the user can judge the risk.
 - **Ask-user marker** (in the git directory): lets the turn end so Claude can
