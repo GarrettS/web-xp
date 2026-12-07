@@ -127,19 +127,24 @@ resolved in one place instead of a side channel:
   next round feeds it to Codex, which either withdraws the finding or — if you
   asked how it is reached — fills in the finding's `trigger` field with a
   concrete accidental scenario so you can judge it.
-- **Defer a propagating gap.** A conformance gap whose fix would reach beyond the
-  touched construct — into other constructs, or a larger refactor — is not forced
-  into this change. File it as a separate issue, then note the deferral and the
-  issue's link or identifier in the review-responses file, or split a whole
-  propagating tier into its own commit or branch. Codex accepts a deferral only
-  when:
-  - the fix reaches beyond the construct. A construct with one caller, or a fix
-    that is an extraction within its own file, is not deferrable;
-  - for a construct that shares a base with others, the shared base is
-    extracted and applied to the constructs in this change; only the others are
-    deferred;
-  - the issue is cited and, where Codex can read it, names the construct and
-    describes the work.
+- **Defer only what Touched-Construct Ownership allows.** A touched construct
+  that does not share a base with other constructs is brought into conformance
+  in this change. A construct that shares a base — shared CSS classes, a common
+  helper — gets the shared base extracted into the module or file that owns it,
+  applied to the constructs in this change; only the other constructs may move
+  onto it later. File an issue for that remaining work and cite it in the
+  review-responses file.
+
+  Every deferral goes through the **deferral pass**. A separate Codex run reads
+  Claude's responses and any unapproved ledger changes, finds each deferral, and
+  must return a verdict on it in order: is the construct shared; if so, is the
+  shared base applied in this change; does the cited issue exist, name the
+  construct, describe the remaining work, and match what Claude says. The script
+  fetches each cited issue from the tracker itself, so Claude cannot supply its
+  text, and an issue it cannot fetch counts as not filed. The script enforces the
+  verdicts: a deferral stands only when all three checks pass and Codex accepts
+  it; every other deferral becomes a finding, and a missing or invalid verdict
+  hands the review back.
 - **Settled decisions.** A finding whose answer depends on the use-case or
   product intent is for the user to decide, not either agent. Record the decision
   and its reason in `prd/review-exclusions.md`, then ask the user to run
@@ -177,6 +182,12 @@ so every worktree of a repo shares them:
   ledger version, named by its git blob hash.
 - `<repo-key>.review-exclusions.log` — one line per approval: time, hash,
   worktree.
+- `<repo-key>.issue-view` — you write this: one line, the command that prints an
+  issue, with `{id}` where the reference goes (for example
+  `bash ~/bin/linear-issue {id}`). The deferral pass runs it for each cited
+  reference. Without it, GitHub references (`#N`, issue URLs) are fetched with
+  `gh`; other references count as not filed. It lives outside the worktree so the
+  agent cannot point it at text it wrote.
 
 ## Stop hook
 

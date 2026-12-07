@@ -77,7 +77,9 @@ naming_raw="$(mktemp)"
 naming_findings="$(mktemp)"
 diff_file="$(mktemp)"
 touched_tmp="$(mktemp)"
-trap 'rm -f "$general" "$naming_raw" "$naming_findings" "$diff_file" "$touched_tmp"' EXIT
+deferral_raw="$(mktemp)"
+deferral_findings="$(mktemp)"
+trap 'rm -f "$general" "$naming_raw" "$naming_findings" "$diff_file" "$touched_tmp" "$deferral_raw" "$deferral_findings"' EXIT
 
 # Fail early and plainly if a prerequisite is missing. No `claude` — this script
 # does not fix anything.
@@ -161,6 +163,103 @@ ${names}" < /dev/null 2>&1 | show_codex || naming_rc=$?
   echo "  naming pass: $(jq 'length' "$naming_findings" 2>/dev/null || echo 0) name(s) flagged"
 }
 
+# Deferral pass. Every place Claude leaves a finding unfixed for later — in its
+# responses, or in unapproved changes to the exclusions ledger — goes to a
+# reviewer that must judge it against Touched-Construct Ownership, in order:
+#   - a construct that does not share a base with others is not deferrable; it
+#     is brought into conformance in this change;
+#   - a construct that shares a base: the shared base is extracted into the
+#     module or file that owns it and applied to the constructs in this change;
+#     only the other constructs may wait;
+#   - what waits needs an issue, and the reviewer vets that issue's text.
+# The script fetches each cited issue itself, so Claude cannot supply the text.
+# The command that prints an issue is set by the user, outside the worktree, in
+# ${state_dir}/<repo-key>.issue-view ({id} is replaced by the issue reference);
+# without it, GitHub references are fetched with gh. An issue that cannot be
+# fetched counts as not filed.
+# The script enforces the verdicts: a deferral the reviewer accepts is still
+# rejected when any check failed, a reviewer failure or invalid output hands the
+# review back, and every rejected deferral becomes a finding.
+run_deferral_pass() {
+  echo "[]" > "$deferral_findings"
+  local claims=""
+  [ -f "$resp_file" ] && claims="${claims}Claude's responses to your findings:
+$(cat "$resp_file")
+"
+  [ "$ledger_unapproved" -eq 1 ] && claims="${claims}
+Changes to the exclusions ledger that the maintainer has not approved:
+$(exclusions_diff .)
+"
+  [ -n "$claims" ] || { echo "  deferral pass: no responses or unapproved ledger changes"; return 0; }
+
+  # Fetch every issue the claims cite: GitHub URLs, #N, and tracker keys
+  # such as GAR-56.
+  local key view_cfg view_cmd refs ref text issues=""
+  key="$(exclusions_repo_key . 2>/dev/null || true)"
+  view_cfg="$(exclusions_state_dir)/${key}.issue-view"
+  view_cmd=""
+  [ -n "$key" ] && [ -f "$view_cfg" ] && view_cmd="$(head -n 1 "$view_cfg")"
+  refs="$(printf '%s' "$claims" \
+    | grep -oE 'https://github\.com/[^[:space:])]+/issues/[0-9]+|#[0-9]+|\b[A-Z][A-Z0-9]+-[0-9]+\b' \
+    | sort -u || true)"
+  while IFS= read -r ref; do
+    [ -n "$ref" ] || continue
+    text=""
+    if [ -n "$view_cmd" ]; then
+      text="$(bash -c "${view_cmd//\{id\}/$ref}" 2>/dev/null || true)"
+    elif command -v gh >/dev/null 2>&1 && [[ "$ref" =~ ^(#|https://github\.com/) ]]; then
+      text="$(gh issue view "${ref#\#}" --json title,state,body \
+        -q '"Title: \(.title)\nState: \(.state)\n\(.body)"' 2>/dev/null || true)"
+    fi
+    issues="${issues}
+=== Issue ${ref} ===
+${text:-NOT FOUND: the tracker returned nothing for this reference. Treat it as not filed.}
+"
+  done <<< "$refs"
+  [ -n "$issues" ] || issues="(No issue reference was cited.)"
+
+  : > "$deferral_raw"
+  local deferral_rc=0
+  [ "$verbose" = "1" ] && echo "  ── Codex · deferral pass ──"
+  codex exec --skip-git-repo-check -s workspace-write "Read the section Touched-Construct Ownership in ${standard}. Below are Claude's statements about findings it has not fixed. Find every deferral in them: each place Claude leaves a finding or a nonconforming construct unfixed and says it is, or will be, handled later or elsewhere — deferred, pre-existing, out of scope, filed, a follow-up, a separate issue. Read the construct in the working tree. Judge each deferral in this order:
+- shared: does the construct share a base with other constructs — shared CSS classes, a common helper? If it does not, the deferral is invalid: the construct must be brought into conformance in this change. Push back: say what to fix here.
+- shared_base_applied: if it is shared, has the shared base been extracted into the module or file that owns it and applied to the constructs in the current change? If not, the deferral is invalid. Only the other constructs may be left to move onto it later.
+- issue_ok: the work that is left must be recorded in an issue. The texts of the cited issues, fetched from the tracker by the review script, are below; Claude did not supply them. The issue must exist, name the construct, describe the remaining work, and match what Claude says about it. A reference marked NOT FOUND is not filed.
+Write ONLY a JSON array to ${deferral_raw}, one element per deferral: {\"file\":\"\",\"line\":0,\"construct\":\"\",\"claim\":\"Claude's words\",\"shared\":false,\"shared_base\":\"the shared base, or empty\",\"shared_base_applied\":false,\"issue\":\"the reference as cited, or empty\",\"issue_ok\":false,\"verdict\":\"accept\" or \"reject\",\"reason\":\"\"}. Use [] only when there is no deferral. Put nothing else in that file.
+
+${claims}
+Issues fetched from the tracker:
+${issues}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
+  if [ "$deferral_rc" -ne 0 ]; then
+    echo "  deferral pass: reviewer did not complete (exit ${deferral_rc}) — handing back to you (see ${codex_log})"
+    exit 3
+  fi
+  jq -e 'type == "array" and all(.[];
+      (.file | type == "string") and (.line | type == "number") and
+      (.construct | type == "string") and (.claim | type == "string") and
+      (.shared | type == "boolean") and (.shared_base_applied | type == "boolean") and
+      (.issue | type == "string") and (.issue_ok | type == "boolean") and
+      (.verdict | type == "string") and (.reason | type == "string"))' "$deferral_raw" >/dev/null 2>&1 \
+    || { echo "  deferral pass: reviewer did not return valid verdicts — handing back to you (see ${codex_log})"; exit 3; }
+  # A deferral stands only when the construct is shared, the shared base is
+  # applied in this change, the issue checks out, and the reviewer accepted it.
+  jq '[.[] | select((.shared and .shared_base_applied and .issue_ok and .verdict == "accept") | not) | {
+        file, line,
+        rule: "Touched-Construct Ownership — deferral rejected",
+        problem: ("Deferral of `" + .construct + "` rejected: " +
+          (if (.shared | not) then "it does not share a base with other constructs, so it is brought into conformance in this change. "
+           elif (.shared_base_applied | not) then "it shares a base (" + .shared_base + "), and the shared base is not yet extracted and applied to the constructs in this change. "
+           elif (.issue_ok | not) then "the cited issue (" + (if .issue == "" then "none" else .issue end) + ") does not exist or does not record the remaining work. "
+           else "" end) + .reason),
+        fix: (if (.shared | not) then "Fix `" + .construct + "` in this change, and withdraw the deferral."
+              elif (.shared_base_applied | not) then "Extract " + .shared_base + " into the module or file that owns it and apply it to the constructs in this change; defer only the others."
+              else "File an issue that names `" + .construct + "` and describes the remaining work, and cite it; or fix it in this change." end),
+        trigger: ""
+      }]' "$deferral_raw" > "$deferral_findings" 2>/dev/null \
+    || { echo "  deferral pass: could not read the verdicts — handing back to you (see ${codex_log})"; exit 3; }
+  echo "  deferral pass: $(jq 'length' "$deferral_raw") deferral(s) judged, $(jq 'length' "$deferral_findings") rejected"
+}
+
 # --- review ---
 
 # Round tracking + state, shared with the Stop hook (review-stop-hook.sh). These
@@ -225,8 +324,7 @@ touched_files="$(printf '%s' "$touched_files" | sort -u)"
 #     marked as not decisions (review-exclusions.sh);
 #   - Claude's responses to the last round's findings (resp_file), so a dispute
 #     or a request to explain a trigger is answered inside the loop, not through
-#     a side channel. A deferral there is accepted only when it meets the
-#     conditions in Touched-Construct Ownership.
+#     a side channel. Deferrals in it are judged by the deferral pass below.
 context=""
 ledger_unapproved=0
 if [ -f "$exclusions_ledger" ]; then
@@ -244,7 +342,6 @@ if [ -f "$resp_file" ]; then
   echo "  feeding Codex Claude's responses from the last round"
   context="${context}
 In a prior round you raised findings. Claude has responded below. Re-review the current change accordingly: if you accept a response, do not re-raise that finding; if you still disagree, raise it again and address Claude's point; if Claude asks how a problem is reached, put a concrete accidental-trigger scenario in that finding's \"trigger\" field.
-When a response defers a finding to a separate issue, accept the deferral only when all of these hold; otherwise raise the finding again and say which condition fails. The fix must reach beyond the touched construct: check the construct's callers and users in the working tree; a construct with one caller, or a fix that is an extraction within its own file, is not deferrable. If the construct shares a base with others, the shared base must be extracted into the module or file that owns it and applied to the constructs in this change; only the other constructs may be deferred. The response must cite the issue by link or identifier; if you can read the issue (for example with gh issue view), read it and confirm it names the construct and describes the work.
 $(cat "$resp_file")
 "
 fi
@@ -258,7 +355,7 @@ general_rc=0
 [ "$verbose" = "1" ] && echo "── Codex · reviewing the change ──"
 codex exec --skip-git-repo-check -s workspace-write "Read ${standard}. The change under review is the unified diff in ${diff_file}. It touches these code files:
 ${touched_files}
-Read each of those files in full from the working tree, then review the change against that standard. Apply Touched-Construct Ownership: for every construct the diff touches — a function, a component, a selector block — judge the WHOLE construct against the standard, not only the lines that changed, so a changed line left inside a nonconforming construct is caught. Do NOT flag constructs the diff does not touch, or the rest of a file; a construct touched only to update a reference (a renamed symbol's call sites, an import path) needs only that reference correct, not a whole-construct audit. Keep each fix proportionate and local — a rename, an extraction, a dead branch; if bringing a touched construct into conformance would require changing other constructs or a larger refactor, say so in the finding's \"fix\" so it can be deferred to a separate issue rather than forced now.
+Read each of those files in full from the working tree, then review the change against that standard. Apply Touched-Construct Ownership: for every construct the diff touches — a function, a component, a selector block — judge the WHOLE construct against the standard, not only the lines that changed, so a changed line left inside a nonconforming construct is caught. Do NOT flag constructs the diff does not touch, or the rest of a file; a construct touched only to update a reference (a renamed symbol's call sites, an import path) needs only that reference correct, not a whole-construct audit. Keep each fix proportionate and local — a rename, an extraction, a dead branch. A touched construct that does not share a base with other constructs is brought into conformance in this change; do not offer to defer it. When a touched construct shares a base with others — shared CSS classes, a common helper — say in the finding's \"fix\" to extract the shared base into the module or file that owns it and apply it to the constructs in this change; only the other constructs may move onto it later, under a separate issue.
 ${context}
 Write ONLY a JSON array to ${general}. Each element: {\"file\":\"\",\"line\":0,\"rule\":\"\",\"problem\":\"\",\"fix\":\"\",\"trigger\":\"\"}. In \"trigger\", when a finding's seriousness depends on how it is reached, describe how it could happen in normal use, especially by accident; use \"\" for a clear-cut rule violation. Use [] when there are no violations. Put nothing else in that file." < /dev/null 2>&1 | show_codex || general_rc=$?
 if [ "$general_rc" -ne 0 ]; then
@@ -268,9 +365,11 @@ fi
 valid_findings "$general" \
   || { echo "general reviewer did not return valid findings JSON — handing back to you (see ${codex_log})"; exit 3; }
 
-# Naming pass, then merge both into the findings file.
+# Deferral pass, then the naming pass, then merge all three into the findings
+# file.
+run_deferral_pass
 run_naming_pass
-jq -s '.[0] + .[1]' "$general" "$naming_findings" > "$out"
+jq -s '.[0] + .[1] + .[2]' "$general" "$deferral_findings" "$naming_findings" > "$out"
 
 count="$(jq 'length' "$out")"
 

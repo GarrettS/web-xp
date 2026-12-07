@@ -76,30 +76,97 @@ lib() { bash -c '. "$1"; shift; "$@"' _ "$LIB" "$@"; }
   [ "$status" -eq 0 ]
 }
 
-@test "code-loop gives Codex unapproved entries as not decisions and tells Claude to ask" {
-  make_repo "$TMP/p"
-  printf 'Deferred: filed as its own issue.\n' >> "$TMP/p/prd/review-exclusions.md"
-  printf 'const b = 2;\n' >> "$TMP/p/a.js"
-  : > "$TMP/cg.md"
+# A stub codex: append each prompt to $CAPTURE, then write the named output
+# file: $DEFERRALS for the deferral pass (default []), [] for the others.
+make_codex_stub() {
   mkdir -p "$TMP/bin"
-  # A stub codex: record the prompt, then write a clean result to the file the
-  # prompt names.
   cat > "$TMP/bin/codex" <<'EOF'
 #!/usr/bin/env bash
 prompt="${@: -1}"
 printf '%s\n' "$prompt" >> "$CAPTURE"
-f="$(printf '%s' "$prompt" | grep -oE 'JSON array to [^ ]+' | head -1 | sed 's/^JSON array to //; s/[.;]$//')"
-echo '[]' > "$f"
+f="$(printf '%s' "$prompt" | grep -oE 'JSON array to [^ ]+' | head -1 | sed 's/^JSON array to //; s/[.;,]$//')"
+case "$prompt" in
+  *"Find every deferral"*) printf '%s\n' "${DEFERRALS:-[]}" > "$f" ;;
+  *) echo '[]' > "$f" ;;
+esac
 EOF
   chmod +x "$TMP/bin/codex"
+  : > "$TMP/cg.md"
+}
+
+run_loop() {
   run env PATH="$TMP/bin:$PATH" CAPTURE="$TMP/prompt" WEB_XP_CG="$TMP/cg.md" \
-    REVIEW_LOOP_OUT="$TMP/out.json" REVIEW_LOOP_VERBOSE=0 bash "$LOOP" "$TMP/p"
+    REVIEW_LOOP_OUT="$TMP/out.json" REVIEW_LOOP_VERBOSE=0 "$@" bash "$LOOP" "$TMP/p"
+}
+
+@test "code-loop gives Codex unapproved entries as not decisions and tells Claude to ask" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'Deferred: filed as its own issue.\n' >> "$TMP/p/prd/review-exclusions.md"
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  run_loop
   [ "$status" -eq 0 ]
   assert_output_matches "web-xp-approve-exclusions"
   run cat "$TMP/prompt"
   assert_output_matches "NOT approved"
   assert_output_matches "\+Deferred: filed as its own issue"
   assert_output_not_matches "maintainer has decided"
+}
+
+@test "a deferral of a construct that shares no base is rejected even if Codex accepts it" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  printf 'Deferring the render refactor to GAR-99.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  run_loop DEFERRALS='[{"file":"a.js","line":2,"construct":"render","claim":"Deferring the render refactor","shared":false,"shared_base":"","shared_base_applied":false,"issue":"GAR-99","issue_ok":true,"verdict":"accept","reason":""}]'
+  [ "$status" -eq 0 ]
+  assert_output_matches "1 finding"
+  assert_output_matches "Deferral of .render. rejected: it does not share a base"
+}
+
+@test "a shared construct whose shared base is not applied in the change is rejected" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  printf 'Deferring the card styles to GAR-99.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferring","shared":true,"shared_base":"the card base rule","shared_base_applied":false,"issue":"GAR-99","issue_ok":true,"verdict":"reject","reason":"extract it first"}]'
+  [ "$status" -eq 0 ]
+  assert_output_matches "shared base is not yet extracted"
+}
+
+@test "a deferral with a valid shared base and a vetted issue stands" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  printf 'Deferring the other card users to GAR-99.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferring","shared":true,"shared_base":"the card base rule","shared_base_applied":true,"issue":"GAR-99","issue_ok":true,"verdict":"accept","reason":""}]'
+  [ "$status" -eq 0 ]
+  assert_output_matches "clean"
+}
+
+@test "the deferral pass fetches cited issues with the user's command, not Claude's text" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  printf 'Deferred to GAR-99 and GAR-100.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  key="$(printf '%s' "$TMP/p" | tr '/' '%')"
+  mkdir -p "$WEB_XP_STATE_DIR"
+  printf '[ "{id}" = GAR-99 ] && echo "Decompose render into named functions"\n' > "$WEB_XP_STATE_DIR/$key.issue-view"
+  run_loop
+  [ "$status" -eq 0 ]
+  run cat "$TMP/prompt"
+  assert_output_matches "=== Issue GAR-99 ===.Decompose render into named functions"
+  assert_output_matches "=== Issue GAR-100 ===.NOT FOUND"
+}
+
+@test "invalid deferral verdicts hand the review back" {
+  make_repo "$TMP/p"
+  make_codex_stub
+  printf 'const b = 2;\n' >> "$TMP/p/a.js"
+  printf 'Deferred.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  run_loop DEFERRALS='[{"file":"a.js","verdict":"accept"}]'
+  [ "$status" -eq 3 ]
+  assert_output_matches "did not return valid verdicts"
 }
 
 @test "the approval command refuses to run without a terminal" {
