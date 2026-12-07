@@ -128,18 +128,20 @@ resolved in one place instead of a side channel:
   asked how it is reached — fills in the finding's `trigger` field with a
   concrete accidental scenario so you can judge it.
 - **Defer only what Touched-Construct Ownership allows.** A touched construct
-  that does not share a base with other constructs is brought into conformance
-  in this change. A construct that shares a base — shared CSS classes, a common
-  helper — gets the shared base extracted into the module or file that owns it,
+  with no dependencies outside this task — no code outside the change that the
+  fix would have to change — is brought into conformance in this change. A
+  construct with dependencies outside this task gets the shared base — shared
+  CSS classes, a common helper — extracted into the module or file that owns it,
   applied to the constructs in this change; only the other constructs may move
   onto it later. File an issue for that remaining work and cite it in the
   review-responses file.
 
   Every deferral goes through the **deferral pass**. A separate Codex run reads
   Claude's responses and any unapproved ledger changes, finds each deferral, and
-  must return a verdict on it in order: is the construct shared; if so, is the
-  shared base applied in this change; does the cited issue exist, name the
-  construct, describe the remaining work, and match what Claude says. The script
+  must return a verdict on it in order: does the construct have dependencies
+  outside this task; if so, is the shared base applied in this change; does the
+  cited issue exist, name the construct, describe the remaining work, and match
+  what Claude says. The script
   fetches each cited issue from the tracker itself, so Claude cannot supply its
   text, and an issue it cannot fetch counts as not filed. The script enforces the
   verdicts: a deferral stands only when all three checks pass and Codex accepts

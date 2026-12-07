@@ -113,25 +113,25 @@ run_loop() {
   assert_output_not_matches "maintainer has decided"
 }
 
-@test "a deferral of a construct that shares no base is rejected even if Codex accepts it" {
+@test "a deferral of a construct with no dependencies outside the task is rejected even if Codex accepts it" {
   make_repo "$TMP/p"
   make_codex_stub
   printf 'const b = 2;\n' >> "$TMP/p/a.js"
   printf 'Deferring the render refactor to GAR-99.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
-  run_loop DEFERRALS='[{"file":"a.js","line":2,"construct":"render","claim":"Deferring the render refactor","shared":false,"shared_base":"","shared_base_applied":false,"issue":"GAR-99","issue_ok":true,"verdict":"accept","reason":""}]'
+  run_loop DEFERRALS='[{"file":"a.js","line":2,"construct":"render","claim":"Deferring the render refactor","outside_deps":false,"outside_deps_found":"","shared_base":"","shared_base_applied":false,"issue":"GAR-99","issue_ok":true,"verdict":"accept","reason":""}]'
   [ "$status" -eq 0 ]
   assert_output_matches "1 finding"
-  assert_output_matches "Deferral of .render. rejected: it does not share a base"
+  assert_output_matches "Deferral of .render. rejected: it has no dependencies outside this task"
 }
 
-@test "a shared construct whose shared base is not applied in the change is rejected" {
+@test "a construct with outside dependencies whose shared base is not applied in the change is rejected" {
   make_repo "$TMP/p"
   make_codex_stub
   printf 'const b = 2;\n' >> "$TMP/p/a.js"
   printf 'Deferring the card styles to GAR-99.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
-  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferring","shared":true,"shared_base":"the card base rule","shared_base_applied":false,"issue":"GAR-99","issue_ok":true,"verdict":"reject","reason":"extract it first"}]'
+  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferring","outside_deps":true,"outside_deps_found":"list.js uses .card","shared_base":"the card base rule","shared_base_applied":false,"issue":"GAR-99","issue_ok":true,"verdict":"reject","reason":"extract it first"}]'
   [ "$status" -eq 0 ]
-  assert_output_matches "shared base is not yet extracted"
+  assert_output_matches "dependencies outside this task \\(list.js uses .card\\)"
 }
 
 @test "a deferral with a valid shared base and a vetted issue stands" {
@@ -139,7 +139,7 @@ run_loop() {
   make_codex_stub
   printf 'const b = 2;\n' >> "$TMP/p/a.js"
   printf 'Deferring the other card users to GAR-99.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
-  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferring","shared":true,"shared_base":"the card base rule","shared_base_applied":true,"issue":"GAR-99","issue_ok":true,"verdict":"accept","reason":""}]'
+  run_loop DEFERRALS='[{"file":"a.css","line":1,"construct":".card","claim":"Deferring","outside_deps":true,"outside_deps_found":"list.js uses .card","shared_base":"the card base rule","shared_base_applied":true,"issue":"GAR-99","issue_ok":true,"verdict":"accept","reason":""}]'
   [ "$status" -eq 0 ]
   assert_output_matches "clean"
 }
