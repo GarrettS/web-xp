@@ -127,21 +127,26 @@ resolved in one place instead of a side channel:
   next round feeds it to Codex, which either withdraws the finding or — if you
   asked how it is reached — fills in the finding's `trigger` field with a
   concrete accidental scenario so you can judge it.
-- **Defer only what Touched-Construct Ownership allows.** A touched construct
-  with no dependencies outside this task — no code outside the change that the
-  fix would have to change — is brought into conformance in this change. Filing a
-  bug never removes the duty to refactor now. A deferral goes through these
-  steps, in order, each written in the review-responses file:
-  1. **Prove scope creep.** List the dependencies outside this task, with file
-     and line, that the fix would have to change. Codex checks each one in the
-     working tree. With none, the construct is fixed in this change.
-  2. **Propose the refactoring and draft the issue.** The refactoring is what
-     this change can do: the shared base extracted into the module or file that
-     owns it, applied to the constructs in this change, so the outside
-     dependencies can move onto it. The draft names the construct, lists the
-     outside dependencies to migrate, and describes the refactoring.
-  3. **Get approval for both.** The script records Codex's approval with an id
-     (`D1`, `D2`, ...) in the state directory, where Claude cannot create one.
+- **Refactor, or prove the scope is larger.** When Codex flags a touched
+  construct, Claude refactors it in this change, or proves to Codex that the
+  refactor would propagate changes outside the scope of this task. A touched
+  construct with no dependencies outside this task — no code outside the change
+  that the fix would have to change — is brought into conformance in this change.
+  Filing a bug never removes the duty to refactor now. A deferral goes through
+  these steps, in order, each written in the review-responses file, and each
+  waits for Codex's approval before the next:
+  1. **Prove scope creep, and nothing else.** List the dependencies outside this
+     task, with file and line, that the fix would have to change. Codex checks
+     each one in the working tree. With none, the construct is fixed in this
+     change. A refactoring or draft given before this step is approved is
+     rejected. On approval, the script records the deferral with an id (`D1`,
+     `D2`, ...) in the state directory, where Claude cannot create one.
+  2. **Propose the refactoring and draft the issue,** under the id. The
+     refactoring is what this change can do: the shared base extracted into the
+     module or file that owns it, applied to the constructs in this change, so
+     the outside dependencies can move onto it. The draft names the construct,
+     lists the outside dependencies to migrate, and describes the refactoring.
+  3. **Get approval for both.**
   4. **Apply the local fix and refactor.** Report it under the id, with no
      issue.
   5. **Get approval for the applied fix.**
@@ -153,11 +158,13 @@ resolved in one place instead of a side channel:
   Every deferral goes through the **deferral pass**, a separate Codex run over
   Claude's responses and any unapproved ledger changes. It has network access so
   Codex can open the issue's link; the other runs stay offline. The script
-  enforces the order: an issue filed before step 3 or step 6, an id not on
-  record, a link Codex cannot open, or an issue that does not match the approved
-  draft or lacks the patch and details fails the deferral. Every deferral short
-  of a proven issue stays a finding, so the loop cannot come back clean in
-  between. A missing or invalid verdict hands the review back.
+  decides each deferral's step from its own record, not from Claude's text, and
+  enforces the order: a draft before step 1 is approved, an issue filed before
+  step 6, an id not on record, a link Codex cannot open, or an issue that does
+  not match the approved draft or lacks the patch and details fails the
+  deferral. Every deferral short of a proven issue stays a finding, so the loop
+  cannot come back clean in between. A missing or invalid verdict hands the
+  review back.
 - **Settled decisions.** A finding whose answer depends on the use-case or
   product intent is for the user to decide, not either agent. Record the decision
   and its reason in `prd/review-exclusions.md`, then ask the user to run
@@ -195,11 +202,11 @@ so every worktree of a repo shares them:
   ledger version, named by its git blob hash.
 - `<repo-key>.review-exclusions.log` — one line per approval: time, hash,
   worktree.
-- `<worktree-key>.deferral-approvals.json` — the deferral requests Codex
-  approved in that worktree: id, file, construct, the outside dependencies, the
-  approved refactoring and issue draft, the time, and, once Codex approves them,
-  the applied fix and the final draft. Written only by the deferral pass. `worktree-key` is the worktree's
-  path with `/` replaced by `%`.
+- `<worktree-key>.deferral-approvals.json` — the deferrals Codex approved
+  in that worktree, with each approved step: the scope (id, file, construct, the
+  outside dependencies), the refactoring and issue draft, and the applied fix
+  and final draft, each with its time. Written only by the deferral pass.
+  `worktree-key` is the worktree's path with `/` replaced by `%`.
 
 ## Stop hook
 

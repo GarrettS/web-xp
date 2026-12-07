@@ -116,7 +116,7 @@ run_loop() {
 
 # A deferral verdict with defaults; pass jq assignments to override fields.
 verdict() {
-  jq -cn "[{file:\"a.css\",line:1,construct:\".card\",claim:\"defer\",approval_id:\"\",stage:\"request\",outside_deps:false,outside_deps_found:\"\",refactor:\"\",refactor_ok:false,fix_ok:false,draft:\"\",draft_ok:false,issue:\"\",issue_opened:false,issue_ok:false,verdict:\"accept\",reason:\"\"} | $1]"
+  jq -cn "[{file:\"a.css\",line:1,construct:\".card\",claim:\"defer\",approval_id:\"\",outside_deps:false,outside_deps_found:\"\",draft_given:false,refactor:\"\",refactor_ok:false,fix_ok:false,draft:\"\",draft_ok:false,issue:\"\",issue_opened:false,issue_ok:false,verdict:\"accept\",reason:\"\"} | $1]"
 }
 
 # Run one round with a deferral in the responses and the given verdict.
@@ -129,68 +129,88 @@ defer_round() {
 approvals_file() { printf '%s/%s.deferral-approvals.json' "$WEB_XP_STATE_DIR" "$(printf '%s' "$TMP/p" | tr '/' '%')"; }
 record() { mkdir -p "$WEB_XP_STATE_DIR"; printf '%s\n' "$1" > "$(approvals_file)"; }
 
-REQUEST_OK='.outside_deps=true | .outside_deps_found="list.js:4 uses .card" | .refactor="extract the card base rule into card.css" | .refactor_ok=true | .draft="Migrate list.js onto the card base rule" | .draft_ok=true'
+AT_PROPOSAL='[{"id":"D1","file":"a.css","construct":".card","scope_approved":true}]'
+AT_FIX='[{"id":"D1","file":"a.css","construct":".card","scope_approved":true,"proposal_approved":true}]'
+AT_ISSUE='[{"id":"D1","file":"a.css","construct":".card","scope_approved":true,"proposal_approved":true,"fix_confirmed":true}]'
 
-@test "step 1: a request with no scope creep is rejected and records nothing" {
+@test "step 1: a deferral with no scope creep is rejected and records nothing" {
   make_repo "$TMP/p"; make_codex_stub
-  defer_round "$(verdict '.refactor_ok=true | .draft_ok=true')"
+  defer_round "$(verdict '.')"
   [ "$status" -eq 0 ]
   assert_output_matches "no dependencies outside this task, so there is no scope creep"
   [ ! -f "$(approvals_file)" ]
 }
 
-@test "step 2: a request with no acceptable refactoring is not approved" {
+@test "step 1: a refactoring or draft given before the scope is approved is rejected" {
   make_repo "$TMP/p"; make_codex_stub
-  defer_round "$(verdict '.outside_deps=true | .outside_deps_found="list.js:4" | .draft_ok=true')"
+  defer_round "$(verdict '.outside_deps=true | .outside_deps_found="list.js:4" | .draft_given=true')"
   [ "$status" -eq 0 ]
-  assert_output_matches "no acceptable refactoring for this change is proposed"
+  assert_output_matches "a refactoring or issue draft was given before the scope was approved"
   [ ! -f "$(approvals_file)" ]
 }
 
-@test "step 2: a request with no acceptable issue draft is not approved" {
+@test "step 1: approved scope creep is recorded with an id, and the refactoring is still owed" {
   make_repo "$TMP/p"; make_codex_stub
-  defer_round "$(verdict '.outside_deps=true | .outside_deps_found="list.js:4" | .refactor_ok=true')"
+  defer_round "$(verdict '.outside_deps=true | .outside_deps_found="list.js:4 uses .card"')"
+  [ "$status" -eq 0 ]
+  assert_output_matches "Scope creep for .\.card. approved as D1 \(list.js:4 uses .card\)"
+  assert_output_not_matches "clean"
+  jq -e '.[0].id == "D1" and .[0].scope_approved == true and .[0].outside_deps == "list.js:4 uses .card" and (.[0].proposal_approved | not)' "$(approvals_file)"
+}
+
+@test "an issue filed before the scope is approved is rejected" {
+  make_repo "$TMP/p"; make_codex_stub
+  defer_round "$(verdict '.outside_deps=true | .outside_deps_found="list.js:4" | .issue="https://example.test/issues/9"')"
+  [ "$status" -eq 0 ]
+  assert_output_matches "an issue was filed before the scope was approved"
+  [ ! -f "$(approvals_file)" ]
+}
+
+@test "an id the script did not record is rejected" {
+  make_repo "$TMP/p"; make_codex_stub
+  defer_round "$(verdict '.approval_id="D7" | .refactor_ok=true | .draft_ok=true')"
+  [ "$status" -eq 0 ]
+  assert_output_matches "no deferral D7 is on record"
+}
+
+@test "steps 2 and 3: a proposal with no acceptable refactoring is not approved" {
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_PROPOSAL"
+  defer_round "$(verdict '.approval_id="D1" | .draft_ok=true')"
+  [ "$status" -eq 0 ]
+  assert_output_matches "no acceptable refactoring for this change"
+}
+
+@test "steps 2 and 3: a proposal with no acceptable issue draft is not approved" {
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_PROPOSAL"
+  defer_round "$(verdict '.approval_id="D1" | .refactor_ok=true')"
   [ "$status" -eq 0 ]
   assert_output_matches "the issue draft is missing"
-  [ ! -f "$(approvals_file)" ]
 }
 
-@test "step 3: an approved request is recorded with its refactoring and draft, and the refactoring is still owed" {
-  make_repo "$TMP/p"; make_codex_stub
-  defer_round "$(verdict "$REQUEST_OK")"
+@test "steps 2 and 3: an approved proposal is recorded, and the refactoring is owed" {
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_PROPOSAL"
+  defer_round "$(verdict '.approval_id="D1" | .refactor="extract the card base rule into card.css" | .refactor_ok=true | .draft="Migrate list.js onto the card base rule" | .draft_ok=true')"
   [ "$status" -eq 0 ]
-  assert_output_matches "approved as D1. The refactoring is owed in this change"
-  assert_output_matches "1 request\(s\) approved, 0 fix\(es\) approved"
-  assert_output_not_matches "clean"
-  jq -e '.[0].id == "D1" and .[0].refactor == "extract the card base rule into card.css" and .[0].draft == "Migrate list.js onto the card base rule"' "$(approvals_file)"
+  assert_output_matches "Refactoring and issue draft for .\.card. under D1 approved"
+  jq -e '.[0].proposal_approved == true and .[0].refactor == "extract the card base rule into card.css" and .[0].draft == "Migrate list.js onto the card base rule"' "$(approvals_file)"
 }
 
-@test "an issue filed before approval is rejected" {
-  make_repo "$TMP/p"; make_codex_stub
-  defer_round "$(verdict "$REQUEST_OK"' | .issue="https://example.test/issues/9"')"
+@test "an issue filed before the proposal is approved is rejected" {
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_PROPOSAL"
+  defer_round "$(verdict '.approval_id="D1" | .refactor_ok=true | .draft_ok=true | .issue="https://example.test/issues/9"')"
   [ "$status" -eq 0 ]
-  assert_output_matches "an issue was filed before approval"
-  [ ! -f "$(approvals_file)" ]
-}
-
-@test "an approval id the script did not record is rejected" {
-  make_repo "$TMP/p"; make_codex_stub
-  defer_round "$(verdict '.approval_id="D7" | .fix_ok=true | .draft_ok=true')"
-  [ "$status" -eq 0 ]
-  assert_output_matches "no approval D7 is on record"
+  assert_output_matches "an issue was filed before the refactoring and draft under D1 were approved"
 }
 
 @test "step 5: a fix report whose fix is not approved stays open" {
-  make_repo "$TMP/p"; make_codex_stub
-  record '[{"id":"D1","file":"a.css","construct":".card"}]'
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_FIX"
   defer_round "$(verdict '.approval_id="D1" | .draft_ok=true | .reason="the base rule is not applied to list.css"')"
   [ "$status" -eq 0 ]
   assert_output_matches "Fix for .\.card. under D1 not approved"
 }
 
 @test "step 6: a fix that changed things needs a redrafted issue" {
-  make_repo "$TMP/p"; make_codex_stub
-  record '[{"id":"D1","file":"a.css","construct":".card"}]'
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_FIX"
   defer_round "$(verdict '.approval_id="D1" | .fix_ok=true')"
   [ "$status" -eq 0 ]
   assert_output_matches "the issue draft does not match it"
@@ -199,8 +219,7 @@ REQUEST_OK='.outside_deps=true | .outside_deps_found="list.js:4 uses .card" | .r
 }
 
 @test "steps 5 and 6: an approved fix and draft are recorded, and the issue is still owed" {
-  make_repo "$TMP/p"; make_codex_stub
-  record '[{"id":"D1","file":"a.css","construct":".card"}]'
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_FIX"
   defer_round "$(verdict '.approval_id="D1" | .fix_ok=true | .refactor="card base rule in card.css, used by a.css" | .draft="final draft" | .draft_ok=true')"
   [ "$status" -eq 0 ]
   assert_output_matches "under D1 approved. The issue is still owed"
@@ -209,33 +228,29 @@ REQUEST_OK='.outside_deps=true | .outside_deps_found="list.js:4 uses .card" | .r
 }
 
 @test "an issue filed before the fix is approved is rejected" {
-  make_repo "$TMP/p"; make_codex_stub
-  record '[{"id":"D1","file":"a.css","construct":".card"}]'
-  defer_round "$(verdict '.approval_id="D1" | .stage="issue" | .issue="https://example.test/issues/9" | .issue_opened=true | .issue_ok=true')"
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_FIX"
+  defer_round "$(verdict '.approval_id="D1" | .fix_ok=true | .draft_ok=true | .issue="https://example.test/issues/9" | .issue_opened=true | .issue_ok=true')"
   [ "$status" -eq 0 ]
-  assert_output_matches "the issue was filed before the fix under D1 was approved"
+  assert_output_matches "an issue was filed before the fix under D1 was approved"
 }
 
 @test "step 7: an issue link Codex could not open is rejected even if Codex accepts it" {
-  make_repo "$TMP/p"; make_codex_stub
-  record '[{"id":"D1","file":"a.css","construct":".card","fix_confirmed":true}]'
-  defer_round "$(verdict '.approval_id="D1" | .stage="issue" | .issue="https://example.test/issues/9" | .issue_ok=true')"
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_ISSUE"
+  defer_round "$(verdict '.approval_id="D1" | .issue="https://example.test/issues/9" | .issue_ok=true')"
   [ "$status" -eq 0 ]
   assert_output_matches "could not be opened, so the claim is unproven"
 }
 
 @test "step 7: an issue that does not match the approved draft or lacks the patch is rejected" {
-  make_repo "$TMP/p"; make_codex_stub
-  record '[{"id":"D1","file":"a.css","construct":".card","fix_confirmed":true}]'
-  defer_round "$(verdict '.approval_id="D1" | .stage="issue" | .issue="https://example.test/issues/9" | .issue_opened=true')"
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_ISSUE"
+  defer_round "$(verdict '.approval_id="D1" | .issue="https://example.test/issues/9" | .issue_opened=true')"
   [ "$status" -eq 0 ]
   assert_output_matches "does not match the approved draft, or lacks the patch and details"
 }
 
 @test "step 7: a filed issue that matches the approved draft and includes the patch completes the deferral" {
-  make_repo "$TMP/p"; make_codex_stub
-  record '[{"id":"D1","file":"a.css","construct":".card","fix_confirmed":true}]'
-  defer_round "$(verdict '.approval_id="D1" | .stage="issue" | .issue="https://example.test/issues/9" | .issue_opened=true | .issue_ok=true')"
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_ISSUE"
+  defer_round "$(verdict '.approval_id="D1" | .issue="https://example.test/issues/9" | .issue_opened=true | .issue_ok=true')"
   [ "$status" -eq 0 ]
   assert_output_matches "clean"
 }
