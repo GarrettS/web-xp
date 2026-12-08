@@ -106,7 +106,13 @@ valid_findings() {
 extract_class_names() {
   {
     # CSS selectors: added lines whose first non-space character is a class dot.
-    grep -E '^\+[[:space:]]*\.' "$1" | grep -oE '\.[A-Za-z][-_A-Za-z0-9]*' | tr -d '.'
+    # Skip JS lines that also lead with a dot but are not selectors: a spread
+    # (...x) and method-chain continuations (.foo(...)). A class selector is
+    # never immediately followed by "(", so method calls are dropped first.
+    grep -E '^\+[[:space:]]*\.' "$1" \
+      | grep -vE '^\+[[:space:]]*\.\.\.' \
+      | sed -E 's/\.[A-Za-z][-_A-Za-z0-9]*\(/ /g' \
+      | grep -oE '\.[A-Za-z][-_A-Za-z0-9]*' | tr -d '.'
     # Class strings in HTML/JS, anchored on the keyword so other quoted text on
     # the line (textContent, placeholders) is not captured. Handles both quote
     # styles.
