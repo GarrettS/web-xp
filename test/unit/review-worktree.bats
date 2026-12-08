@@ -133,6 +133,58 @@ touch_hook() {
   [ -z "$output" ]
 }
 
+# A codex stub that COMPLETES a review with one finding: the general pass's prompt
+# names the JSON file to write and has no "verdict" key, so it gets one finding; the
+# deferral and naming passes (their prompts carry "verdict") get []. So code-loop
+# returns findings rather than failing, as the ask-user escape tests need (the empty
+# setup stub makes the review fail instead).
+make_findings_codex() {
+  local dir="$1"; mkdir -p "$dir"
+  cat > "$dir/codex" <<'STUB'
+#!/usr/bin/env bash
+prompt="$*"
+out="$(printf '%s\n' "$prompt" | grep -oE 'JSON array to [^ ]+' | head -1 | sed -E 's/^JSON array to //; s/[.;,]$//')"
+[ -n "$out" ] || exit 0
+case "$prompt" in
+  *verdict*) printf '%s' '[]' > "$out" ;;
+  *) printf '%s' '[{"file":"a.js","line":1,"rule":"Test rule","problem":"p","fix":"f","trigger":""}]' > "$out" ;;
+esac
+exit 0
+STUB
+  chmod +x "$dir/codex"
+}
+
+@test "the ask-user marker lets the stop pass once and is consumed" {
+  make_repo "$TMP/main"
+  git -C "$TMP/main" worktree add -q -b feat "$TMP/feat"
+  printf 'const b = 2;\n' >> "$TMP/feat/a.js"
+  echo "$TMP/feat" > "$STATE/s1.wt"
+  make_findings_codex "$TMP/askbin"
+
+  gd="$(git -C "$TMP/feat" rev-parse --absolute-git-dir)"
+  : > "$gd/.web-xp-review-ask-user"            # the agent's request to stop and ask
+
+  run env HOME="$HOME_DIR" PATH="$TMP/askbin:$BIN:$PATH" WEB_XP_STATE_DIR="$STATE" \
+    bash "$STOP_HOOK" <<< '{"session_id":"s1","cwd":"'"$TMP/main"'"}'
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]                             # stop allowed, no block emitted
+  [ ! -f "$gd/.web-xp-review-ask-user" ]       # marker consumed (one request per use)
+  [ "$(cat "$gd/.web-xp-review-asks")" = "1" ] # escape counted
+}
+
+@test "a completed review with findings and no marker still blocks" {
+  make_repo "$TMP/main"
+  git -C "$TMP/main" worktree add -q -b feat "$TMP/feat"
+  printf 'const b = 2;\n' >> "$TMP/feat/a.js"
+  echo "$TMP/feat" > "$STATE/s1.wt"
+  make_findings_codex "$TMP/askbin"
+
+  run env HOME="$HOME_DIR" PATH="$TMP/askbin:$BIN:$PATH" WEB_XP_STATE_DIR="$STATE" \
+    bash "$STOP_HOOK" <<< '{"session_id":"s1","cwd":"'"$TMP/main"'"}'
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.decision == "block"' >/dev/null
+}
+
 @test "install registers the PostToolUse touch hook with an edit matcher" {
   TMP_HOME="$TMP/installhome"
   mkdir -p "$TMP_HOME/.web-xp/tools"
