@@ -89,6 +89,12 @@ gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || exit 0
 [ -n "$gitdir" ] || exit 0
 blocks_file="${gitdir}/.web-xp-review-blocks"
 out_file="${gitdir}/.web-xp-review-findings.json"
+# Ask-user escape state. The marker is the agent's request to stop and ask the
+# user about a finding the gate cannot settle (a product-intent question). code-loop.sh
+# tells the agent to create this marker — this hook honors it below, so the agent
+# can consult the user at once rather than burning review rounds up to the cap.
+ask_marker="${gitdir}/.web-xp-review-ask-user"
+asks_file="${gitdir}/.web-xp-review-asks"
 
 blocks="$(cat "$blocks_file" 2>/dev/null || echo 0)"
 [ "$blocks" -ge 0 ] 2>/dev/null || blocks=0
@@ -132,7 +138,26 @@ if [ "$loop_rc" -eq 0 ]; then
 fi
 
 if [ "$loop_rc" -eq 0 ] && [ "$count" = "0" ]; then
-  rm -f "$blocks_file" 2>/dev/null
+  rm -f "$blocks_file" "$asks_file" "$ask_marker" 2>/dev/null
+  exit 0
+fi
+
+# Ask-user escape. When the review COMPLETED with findings and the agent has asked
+# to consult the user (the marker is present), let this turn end once so the agent
+# can surface the open findings and ask — without first burning review rounds up to
+# the cap. Consume the marker (one request per use) and count it. This never records
+# a clean result: the findings stay open, so the next turn runs Codex again and
+# blocks unless the user has acted (approved an exclusion, or the agent fixed it). It
+# applies only to a COMPLETED review with real findings, never a failed run. The
+# marker lives in the worktree, which is safe here because — unlike the review
+# off-switch — it cannot fake "clean" or skip the review; it only buys one turn-end
+# with the findings open and visible, and it cannot loop on its own, since ending the
+# turn hands control to the user.
+if [ "$loop_rc" -eq 0 ] && [ -f "$ask_marker" ]; then
+  rm -f "$ask_marker" 2>/dev/null
+  asks="$(cat "$asks_file" 2>/dev/null || echo 0)"
+  [ "$asks" -ge 0 ] 2>/dev/null || asks=0
+  echo "$((asks + 1))" > "$asks_file" 2>/dev/null || true
   exit 0
 fi
 
@@ -148,7 +173,7 @@ else
   reason="Codex reviewed ${wt} and reported ${count} finding(s). The change is NOT approved, and you cannot finish until Codex returns clean. Findings:
 ${findings_list}
 
-Fix the ones you agree with, then try to finish again — the gate re-runs Codex. For a finding whose answer depends on the use-case or product intent, write the user's decision in prd/review-exclusions.md and ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal; Codex treats the entry as a decision only once they approve it. Editing the review state files does not bypass the gate; it runs Codex fresh every time."
+Fix the ones you agree with, then try to finish again — the gate re-runs Codex. For a finding whose answer depends on the use-case or product intent, write the user's decision in prd/review-exclusions.md and ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal (Codex treats the entry as a decision only once they approve it). If you need to stop this turn to ask the user, create ${ask_marker} and finish — the gate lets the turn end once, with the findings left open. Editing the review state files does not bypass the gate; it runs Codex fresh every time."
 fi
 
 jq -n --arg r "$reason" '{decision:"block", reason:$r}'
