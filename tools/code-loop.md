@@ -165,6 +165,13 @@ resolved in one place instead of a side channel:
   deferral. Every deferral short of a proven issue stays a finding, so the loop
   cannot come back clean in between. A missing or invalid verdict hands the
   review back.
+
+  A deferral keeps its id across rounds. A deferral restated without its id is
+  matched to the record for the same construct in the same file — names with
+  the same words match, ignoring case, punctuation and word order — and judged
+  at that record's next step. It never gets a second id. The deferral pass
+  prints each deferral with its id and step, so a deferral that repeats a step
+  is visible.
 - **Settled decisions.** A finding whose answer depends on the use-case or
   product intent is for the user to decide, not either agent. Record the decision
   and its reason in `prd/review-exclusions.md`, then ask the user to run

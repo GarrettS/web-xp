@@ -225,7 +225,7 @@ $(exclusions_diff .)
 
 A deferral goes through these steps, in order, and each waits for your approval before the next: (1) Claude proves scope creep, and nothing else; (2) Claude proposes the refactoring that can be done in this change and drafts the issue for the rest; (3) you approve both; (4) Claude applies the local fix and refactor; (5) you approve the applied fix; (6) if the fix changed anything, Claude redrafts the issue until you approve it; (7) Claude files the issue, including the patch and details, and proves it. Filing a bug never removes the duty to refactor now.
 
-For each deferral, set approval_id to the id Claude cites from the deferrals on record below, or empty if it cites none. The record shows which steps are approved: scope_approved, proposal_approved, fix_confirmed. Judge the deferral at its next step:
+For each deferral, set approval_id to the id of the deferral on record below for the same construct in the same file, whether or not Claude cites that id. Leave approval_id empty only when no deferral on record covers that construct. Never treat a construct already on record as a new deferral. The record shows which steps are approved: scope_approved, proposal_approved, fix_confirmed. Judge the deferral at its next step:
 
 No id — step 1, scope:
 - outside_deps: does the construct have dependencies outside this task — code outside this change that the fix would have to change? Check every dependency Claude lists, and any you find, in the working tree. List the real ones (file and line) in outside_deps_found. With none, there is no scope creep: the construct is brought into conformance in this change. Push back: say what to fix here.
@@ -267,6 +267,26 @@ ${claims}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
       (.verdict | type == "string") and (.reason | type == "string"))' "$deferral_raw" >/dev/null 2>&1 \
     || { echo "  deferral pass: reviewer did not return valid verdicts — handing back to you (see ${codex_log})"; exit 3; }
 
+  # Two names refer to the same construct when they have the same words,
+  # ignoring case, punctuation and word order: "photo-component selectors" and
+  # "Selectors, photo component" match. construct_key turns a name into that
+  # word list. The jq definition is shared by the steps below.
+  local key_def='def construct_key: ascii_downcase | gsub("[^a-z0-9]+"; " ") | split(" ") | map(select(length > 0)) | unique;'
+
+  # Give an uncited deferral the id of the record that already covers it. Codex
+  # is told to do this, but when it leaves approval_id empty, look for a record
+  # in the same file with the same construct words and use the first one. Without
+  # this, a restated deferral is judged at step 1 again and gets a new id every
+  # round, so the loop never comes back clean.
+  local matched
+  matched="$(jq --argjson ap "$approvals" "${key_def}"'
+      map(. as $d
+        | if $d.approval_id != "" then .
+          else ($ap | map(select(.file == $d.file and (.construct | construct_key) == ($d.construct | construct_key))) | first) as $r
+            | if $r == null then . else . + {approval_id: $r.id} end
+          end)' "$deferral_raw")" \
+    || { echo "  deferral pass: could not read the verdicts — handing back to you (see ${codex_log})"; exit 3; }
+
   # Tag each verdict with its step, taken from the script's own record: scope
   # (no id), proposal, fix, issue, or unknown (an id not on record).
   local judged
@@ -276,15 +296,17 @@ ${claims}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
                       elif $r == null then "unknown"
                       elif ($r.proposal_approved != true) then "proposal"
                       elif ($r.fix_confirmed != true) then "fix"
-                      else "issue" end)})' "$deferral_raw")" \
+                      else "issue" end)})' <<< "$matched")" \
     || { echo "  deferral pass: could not read the verdicts — handing back to you (see ${codex_log})"; exit 3; }
 
   # Record what the reviewer approved this round: a scope (new id), a proposal,
-  # or a fix with its final draft. Ids continue from the existing record.
+  # or a fix with its final draft. Ids continue from the existing record. Two
+  # accepted step-1 deferrals for the same file and construct get one id.
   local now updated
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  updated="$(jq -n --argjson ap "$approvals" --argjson j "$judged" --arg t "$now" '
+  updated="$(jq -n --argjson ap "$approvals" --argjson j "$judged" --arg t "$now" "${key_def}"'
       ($j | map(select(.step == "scope" and .issue == "" and (.draft_given | not) and .outside_deps and .verdict == "accept"))
+          | unique_by([.file, (.construct | construct_key)])
           | to_entries
           | map({id: ("D" + ((.key + ($ap | length) + 1) | tostring)), file: .value.file,
                  construct: .value.construct, outside_deps: .value.outside_deps_found,
@@ -306,7 +328,7 @@ ${claims}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
   fi
 
   # Every deferral that is not complete becomes a finding.
-  jq --argjson ap "$approvals" --argjson up "$updated" '
+  jq --argjson ap "$approvals" --argjson up "$updated" "${key_def}"'
       def finding($problem; $fix): {file, line, rule: "Touched-Construct Ownership — deferral", problem: $problem, fix: $fix, trigger: ""};
       def name: "`" + .construct + "`";
       [.[] | . as $d |
@@ -323,7 +345,7 @@ ${claims}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
           elif .verdict != "accept" then
             finding("Scope for " + name + " not approved: " + .reason; "Address the reason, or fix it in this change.")
           else
-            ($up | map(. as $u | select($u.file == $d.file and $u.construct == $d.construct and (([$ap[].id] | index($u.id)) == null))) | first | .id) as $id |
+            ($up | map(. as $u | select($u.file == $d.file and ($u.construct | construct_key) == ($d.construct | construct_key) and (([$ap[].id] | index($u.id)) == null))) | first | .id) as $id |
             finding("Scope creep for " + name + " approved as " + $id + " (" + .outside_deps_found + "). The refactoring is still owed in this change.";
                     "Under " + $id + ", propose the refactoring for this change — the shared base extracted into the module or file that owns it, applied to the constructs in this change — and draft the issue for the outside dependencies. Do not file anything.")
           end
@@ -377,6 +399,16 @@ ${claims}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
       ]' <<< "$judged" > "$deferral_findings" 2>/dev/null \
     || { echo "  deferral pass: could not read the verdicts — handing back to you (see ${codex_log})"; exit 3; }
   echo "  deferral pass: $(jq 'length' "$deferral_raw") deferral(s) judged, $(jq 'length' "$deferral_findings") still open"
+
+  # List each judged deferral with its id and the step it was judged at, so
+  # Claude and the user can see whether a deferral moves forward or repeats. A
+  # deferral approved at step 1 this round shows its new id.
+  jq -r --argjson ap "$approvals" --argjson up "$updated" "${key_def}"'
+      .[] | . as $d
+      | (if $d.approval_id != "" then $d.approval_id
+         else ($up | map(. as $u | select($u.file == $d.file and ($u.construct | construct_key) == ($d.construct | construct_key) and (([$ap[].id] | index($u.id)) == null))) | first | .id // "no id")
+         end) as $id
+      | "    \($id) · step: \($d.step) · \($d.file):\($d.line) · \($d.construct) · \($d.verdict)"' <<< "$judged" 2>/dev/null || true
 }
 
 # --- review ---
