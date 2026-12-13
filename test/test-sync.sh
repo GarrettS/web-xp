@@ -10,6 +10,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SYNC_SCRIPT="$REPO_ROOT/tools/check-web-xp-sync.sh"
 BUILD_SCRIPT="$REPO_ROOT/tools/build-adapter-skills.sh"
+CONTRACT_SCRIPT="$REPO_ROOT/tools/build-contracts.sh"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -53,6 +54,10 @@ echo ok'
 mkdir -p "$CASE_DIR/tools"
 cp "$SYNC_SCRIPT" "$CASE_DIR/tools/check-web-xp-sync.sh"
 cp "$BUILD_SCRIPT" "$CASE_DIR/tools/build-adapter-skills.sh"
+cp "$CONTRACT_SCRIPT" "$CASE_DIR/tools/build-contracts.sh"
+write_file "adapters/shared-base/AGENT.md" "# Contract"
+write_file "adapters/claude/overlay.md" "## Claude Code"
+write_file "adapters/codex/overlay.md" "## Codex"
 
 for skill_name in web-xp web-xp-check web-xp-review web-xp-on web-xp-off; do
   write_file "adapters/shared-base/skills/${skill_name}.md" "# ${skill_name}
