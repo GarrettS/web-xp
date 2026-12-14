@@ -255,6 +255,47 @@ AT_ISSUE='[{"id":"D1","file":"a.css","construct":".card","scope_approved":true,"
   assert_output_matches "clean"
 }
 
+@test "an uncited deferral already on record is judged at its next step and gets no new id" {
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_PROPOSAL"
+  defer_round "$(verdict '.outside_deps=true | .outside_deps_found="list.js:4"')"
+  [ "$status" -eq 0 ]
+  assert_output_matches "under D1 not approved: no acceptable refactoring"
+  assert_output_not_matches "approved as D2"
+  jq -e 'length == 1' "$(approvals_file)"
+}
+
+@test "a construct named with the same words in another order or case matches its record" {
+  make_repo "$TMP/p"; make_codex_stub
+  record '[{"id":"D1","file":"a.css","construct":"photo-component selectors","scope_approved":true}]'
+  defer_round "$(verdict '.construct="Selectors, Photo component" | .outside_deps=true | .outside_deps_found="list.js:4"')"
+  [ "$status" -eq 0 ]
+  assert_output_matches "under D1"
+  jq -e 'length == 1' "$(approvals_file)"
+}
+
+@test "a construct in another file does not match a record" {
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_PROPOSAL"
+  defer_round "$(verdict '.file="b.css" | .outside_deps=true | .outside_deps_found="list.js:4"')"
+  [ "$status" -eq 0 ]
+  assert_output_matches "approved as D2"
+  jq -e 'length == 2' "$(approvals_file)"
+}
+
+@test "two matching step-1 deferrals in one round record one id" {
+  make_repo "$TMP/p"; make_codex_stub
+  defer_round "$(jq -cn --argjson a "$(verdict '.outside_deps=true | .outside_deps_found="list.js:4"')" \
+    --argjson b "$(verdict '.construct=".Card" | .outside_deps=true | .outside_deps_found="list.js:4"')" '$a + $b')"
+  [ "$status" -eq 0 ]
+  jq -e 'length == 1 and .[0].id == "D1"' "$(approvals_file)"
+}
+
+@test "the deferral pass lists each deferral with its id and step" {
+  make_repo "$TMP/p"; make_codex_stub; record "$AT_PROPOSAL"
+  defer_round "$(verdict '.approval_id="D1" | .draft_ok=true')"
+  [ "$status" -eq 0 ]
+  assert_output_matches "D1 · step: proposal · a.css:1 · .card"
+}
+
 @test "only the deferral pass runs Codex with network access" {
   make_repo "$TMP/p"
   make_codex_stub
