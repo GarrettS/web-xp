@@ -22,6 +22,8 @@
 # that is ambiguous is reviewed rather than wrongly skipped. A path with no file
 # on disk (a deletion) cannot be read, so it keeps the extension-only decision.
 #
+# Out of scope: the .web-xp-drafts/ folder, which holds staged drafts.
+#
 # Out of scope: test code. It gets a separate review approach, so this loop does
 # not judge it. A path is test code when it has a test directory anywhere in it
 # (test*/, __tests__/, spec/, e2e/) or its file name is *.test.* or *.spec.* .
@@ -53,6 +55,11 @@ while IFS= read -r -d '' f; do
   case "$f" in
     *.js|*.mjs|*.ts|*.html|*.css) ;;
     *) continue ;;
+  esac
+  # Staged drafts and their review records (.web-xp-drafts/) are not app code.
+  # The drafts are reviewed with code-loop.sh --drafts, under their target path.
+  case "$f" in
+    .web-xp-drafts/*) continue ;;
   esac
   # A test directory anywhere in the path. Lead with "/" so a top-level test
   # directory ("test/foo.js") matches the "*/dir/*" shapes too.

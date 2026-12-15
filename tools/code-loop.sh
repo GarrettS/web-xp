@@ -24,16 +24,22 @@
 #  agents. This script removes that relay; it no longer iterates.)
 #
 # Usage:
-#   tools/code-loop.sh
+#   tools/code-loop.sh [worktree]
+#   tools/code-loop.sh --drafts [worktree]
 #
 # Reviews your uncommitted change — `git diff HEAD` plus untracked new code
-# files — relative to the current commit. An optional first argument names the
+# files — relative to the current commit. An optional argument names the
 # worktree to review; it defaults to the current directory.
+#
+# With --drafts it reviews the drafts the staging hook (review-draft-hook.sh)
+# saved, together with the uncommitted change, before the user sees them. See
+# the section "staged drafts" below.
 #
 # Output: prints the findings, and writes them as a JSON array to
 # $REVIEW_LOOP_OUT (default ./review-findings.json) for Claude to read. Codex's
 # own reasoning streams to the screen as it reviews, so each round is visible;
 # set REVIEW_LOOP_VERBOSE=0 to hide it (it still goes to the per-worktree log).
+# With --drafts it is hidden unless REVIEW_LOOP_VERBOSE=1.
 #
 # Needs on PATH: git, jq, the `codex` CLI.
 # Needs the standard installed at ~/.web-xp/code-guidelines.md (run install.sh).
@@ -54,12 +60,29 @@ scope_filter="${script_dir}/review-scope.sh"
 # The approval check for the review-exclusions ledger, shared with finish.sh.
 exclusions_lib="${script_dir}/review-exclusions.sh"
 
-# Optional first argument: the worktree to review. Default is the current
-# directory. Everything below runs relative to it, so the review targets this
-# worktree and its branch, not wherever the script was launched from. The
-# sibling scripts above are located by this script's own path, so this cd does
-# not affect them.
-wt="${1:-}"
+# The paths of staged drafts and their review state, shared with the staging
+# hook and the Stop hook.
+drafts_lib="${script_dir}/review-drafts.sh"
+# The rules for which findings reach the user, and the round limit, shared with
+# the Stop hook.
+findings_lib="${script_dir}/review-findings.sh"
+# The greppable check that runs on the drafts before Codex. It is in bin/, next
+# to tools/, both in this repo and in an install (~/.web-xp/bin/).
+pre_commit_check="${script_dir}/../bin/pre-commit-check.sh"
+
+# Arguments: --drafts reviews the staged drafts; any other argument is the
+# worktree to review. The default worktree is the current directory.
+# Everything below runs relative to it, so the review targets this worktree and
+# its branch, not wherever the script was launched from. The sibling scripts
+# above are located by this script's own path, so this cd does not affect them.
+drafts_mode=0
+wt=""
+for arg in "$@"; do
+  case "$arg" in
+    --drafts) drafts_mode=1 ;;
+    *) wt="$arg" ;;
+  esac
+done
 if [ -n "$wt" ]; then
   git -C "$wt" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
     || { echo "not a git worktree: $wt"; exit 2; }
@@ -89,8 +112,18 @@ done
 [ -f "$standard" ] || { echo "standard not found: $standard (run install.sh)"; exit 2; }
 [ -f "$diff_builder" ] || { echo "missing change-set builder: $diff_builder (reinstall)"; exit 2; }
 [ -f "$exclusions_lib" ] || { echo "missing exclusions check: $exclusions_lib (reinstall)"; exit 2; }
+[ -f "$drafts_lib" ] || { echo "missing drafts paths: $drafts_lib (reinstall)"; exit 2; }
+[ -f "$findings_lib" ] || { echo "missing findings rules: $findings_lib (reinstall)"; exit 2; }
+if [ "$drafts_mode" -eq 1 ] && [ ! -f "$pre_commit_check" ]; then
+  echo "missing pre-commit-check: $pre_commit_check (reinstall)"
+  exit 2
+fi
 # shellcheck source=review-exclusions.sh
 . "$exclusions_lib"
+# shellcheck source=review-drafts.sh
+. "$drafts_lib"
+# shellcheck source=review-findings.sh
+. "$findings_lib"
 git rev-parse --verify HEAD >/dev/null 2>&1 || { echo "no commit to diff against (HEAD is unborn)"; exit 2; }
 
 # A usable result is a JSON array whose every element carries the five fields
@@ -222,7 +255,7 @@ $(exclusions_diff .)
   local deferral_rc=0
   [ "$verbose" = "1" ] && echo "  ── Codex · deferral pass ──"
   codex exec --skip-git-repo-check -s workspace-write -c sandbox_workspace_write.network_access=true "Read the section Touched-Construct Ownership in ${standard}. Below are Claude's statements about findings it has not fixed. Find every deferral in them: each place Claude leaves a finding or a nonconforming construct unfixed and says it is, or will be, handled later or elsewhere — deferred, pre-existing, out of scope, filed, a follow-up, a separate issue, or a request to defer. Read the construct and the change in the working tree.
-
+${drafts_note}
 A deferral goes through these steps, in order, and each waits for your approval before the next: (1) Claude proves scope creep, and nothing else; (2) Claude proposes the refactoring that can be done in this change and drafts the issue for the rest; (3) you approve both; (4) Claude applies the local fix and refactor; (5) you approve the applied fix; (6) if the fix changed anything, Claude redrafts the issue until you approve it; (7) Claude files the issue, including the patch and details, and proves it. Filing a bug never removes the duty to refactor now.
 
 For each deferral, set approval_id to the id of the deferral on record below for the same construct in the same file, whether or not Claude cites that id. Leave approval_id empty only when no deferral on record covers that construct. Never treat a construct already on record as a new deferral. The record shows which steps are approved: scope_approved, proposal_approved, fix_confirmed. Judge the deferral at its next step:
@@ -411,6 +444,328 @@ ${claims}" < /dev/null 2>&1 | show_codex || deferral_rc=$?
       | "    \($id) · step: \($d.step) · \($d.file):\($d.line) · \($d.construct) · \($d.verdict)"' <<< "$judged" 2>/dev/null || true
 }
 
+# --- staged drafts (--drafts) ---
+#
+# With --drafts the change under review is the uncommitted change on disk plus
+# every draft the staging hook (review-draft-hook.sh) saved in
+# .web-xp-drafts/staged/. A draft is the full new content of one file, saved
+# under the file's path in the worktree. All drafts go to Codex in one run, so a
+# change that spans a CSS file and a JS file is one review.
+#
+# The loop for one change (one set of staged drafts) ends with a result:
+#   - agree: Codex returns no findings.
+#   - a question for the user: Claude created the ask-user marker, and this
+#     run's findings are ready for the user (review-findings.sh): at least one
+#     is a user decision, and none is a finding Claude can fix. Otherwise the
+#     marker is removed and the loop goes on.
+#   - the round limit: three counted rounds. A round counts only when a finding
+#     from the previous round comes back (review-findings.sh). A user message or
+#     a new turn does not reset the count; only a new change does.
+# Every ending is decided after Codex runs on the drafts as they are now, so the
+# findings the user sees come from a review of the version Claude applies.
+# When the loop ends, each draft's hash is recorded in the state dir, so the
+# staging hook lets the calls that apply the drafts reach the user's prompt. On
+# every ending but agree, the drafts are recorded as "open" (not reviewed
+# clean), and the user sees each open finding in Codex's words, labeled with
+# its kind.
+
+# Text added to Codex's prompts in drafts mode. Empty in the normal mode.
+drafts_note=""
+
+# Fill draft_paths with the path of each staged draft that is in scope, sorted,
+# and draft_hashes with each draft's blob hash in the same order. Drafts that
+# equal their file on disk were applied, so they are removed first.
+collect_drafts() {
+  local found in_scope rel
+  draft_paths=()
+  draft_hashes=()
+  drafts_prune_applied "$top"
+  [ -d "$staged_dir" ] || return 0
+  found="$(mktemp)"
+  in_scope="$(mktemp)"
+  ( cd "$staged_dir" && find . -type f -print0 ) > "$found"
+  # Turn "./css/a.css" into "css/a.css", then keep the in-scope paths. The
+  # scope filter runs from the worktree root, as it does for files on disk.
+  while IFS= read -r -d '' rel; do
+    printf '%s\0' "${rel#./}"
+  done < "$found" | sort -z | bash "$scope_filter" > "$in_scope"
+  while IFS= read -r -d '' rel; do
+    draft_paths+=("$rel")
+    draft_hashes+=("$(git hash-object --no-filters "$staged_dir/$rel")")
+  done < "$in_scope"
+  rm -f "$found" "$in_scope"
+}
+
+# Succeeds when every draft still has the hash it had before Codex ran. Codex
+# runs with -s workspace-write in the worktree, so it could change a draft.
+drafts_unchanged() {
+  local i=0 now
+  while [ "$i" -lt "${#draft_paths[@]}" ]; do
+    now="$(git hash-object --no-filters "$staged_dir/${draft_paths[$i]}" 2>/dev/null || true)"
+    [ "$now" = "${draft_hashes[$i]}" ] || return 1
+    i=$((i + 1))
+  done
+  return 0
+}
+
+# Append one unified diff per draft to the change file, from the file on disk
+# (or nothing, for a new file) to the draft. Both labels name the target path,
+# so a finding's file and line point at the file the draft will replace.
+append_draft_diffs() {
+  local rel old_file old_label rc
+  for rel in "${draft_paths[@]}"; do
+    old_file="$rel"
+    old_label="a/$rel"
+    if [ ! -f "$old_file" ]; then
+      old_file=/dev/null
+      old_label=/dev/null
+    fi
+    # diff exits 1 when the files differ, the normal case here. Above 1 is an
+    # error.
+    rc=0
+    diff -u --label "$old_label" --label "b/$rel" "$old_file" "$staged_dir/$rel" >> "$diff_file" || rc=$?
+    [ "$rc" -le 1 ] || return 1
+  done
+}
+
+# Start this run's audit folder in .web-xp-drafts/reviews/ with a copy of
+# each draft as reviewed. The folder is numbered by the run. The record says "did not complete" until the round
+# ends, so a run that fails leaves that decision.
+start_audit() {
+  local rel
+  review_dir="$(drafts_reviews_dir "$top")/$(date -u +%Y%m%dT%H%M%SZ)-round-${run}"
+  mkdir -p "$review_dir/drafts"
+  for rel in "${draft_paths[@]}"; do
+    mkdir -p "$(dirname "$review_dir/drafts/$rel")"
+    cp "$staged_dir/$rel" "$review_dir/drafts/$rel"
+  done
+  write_audit_record "did not complete"
+}
+
+# Write the run's record: time, run number, counted rounds, decision, and each
+# file with the hash of its draft.
+#   $1 decision
+write_audit_record() {
+  local i=0
+  {
+    printf 'time: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'round: %s\n' "$run"
+    printf 'counted rounds: %s\n' "$counted"
+    printf 'decision: %s\n' "$1"
+    printf 'files:\n'
+    while [ "$i" -lt "${#draft_paths[@]}" ]; do
+      printf '  %s %s\n' "${draft_paths[$i]}" "${draft_hashes[$i]}"
+      i=$((i + 1))
+    done
+  } > "$review_dir/record.txt"
+}
+
+# Record each draft's hash with the loop's result, so the staging hook lets the
+# calls that apply the drafts reach the user's prompt. "open" also saves the
+# findings the user is to see with each prompt.
+#   $1 status: clean or open, $2 file holding the open findings (for open)
+record_loop_end() {
+  local record i=0
+  record="$(drafts_state_file "$top" drafts-reviewed)"
+  mkdir -p "$(drafts_state_dir)"
+  : > "$record"
+  while [ "$i" -lt "${#draft_paths[@]}" ]; do
+    printf '%s %s %s\n' "$1" "${draft_hashes[$i]}" "${draft_paths[$i]}" >> "$record"
+    i=$((i + 1))
+  done
+  if [ "$1" = "open" ]; then
+    cp "$2" "$(drafts_state_file "$top" drafts-open.json)"
+  else
+    rm -f "$(drafts_state_file "$top" drafts-open.json)"
+  fi
+}
+
+# Tell Claude how to apply the drafts.
+print_apply_steps() {
+  echo "Apply each draft now: send one call per file whose result equals its draft — an Edit against the file on disk for an existing file, or a Write for a new file. Each call goes to the user's normal permission prompt."
+  echo "Drafts: ${staged_dir}"
+}
+
+# End the loop with findings for the user: record the drafts as "open", print
+# the findings, and tell Claude to apply the drafts and tell the user.
+#   $1 why the loop ended, $2 file holding the open findings
+end_loop_open() {
+  cp "$2" "$review_dir/findings.json"
+  write_audit_record "ended: $1"
+  record_loop_end open "$2"
+  cp "$2" "$out"
+  echo "── Review loop ended: $1 ──"
+  findings_for_user "$2"
+  echo
+  echo "The change is NOT reviewed clean. The user sees these findings, in Codex's words and labeled with their kind, with each apply prompt."
+  print_apply_steps
+  exit 0
+}
+
+# Before Codex runs: collect the drafts. The loop's endings are decided after
+# Codex runs (finish_drafts_round), so the findings the user sees come from a
+# review of the drafts as they are now.
+prepare_drafts_round() {
+  top="$(git rev-parse --show-toplevel)"
+  cd "$top"
+  staged_dir="$(drafts_staged_dir "$top")"
+  rounds_file="$(drafts_state_file "$top" drafts-rounds)"
+  runs_file="$(drafts_state_file "$top" drafts-runs)"
+  last_file="$(drafts_state_file "$top" drafts-last.json)"
+  collect_drafts
+  if [ "${#draft_paths[@]}" -eq 0 ]; then
+    echo "No staged drafts to review in ${staged_dir}."
+    exit 2
+  fi
+  mkdir -p "$(drafts_state_dir)"
+  [ -f "$last_file" ] || echo "[]" > "$last_file"
+
+  counted="$(cat "$rounds_file" 2>/dev/null || echo 0)"
+  [ "$counted" -ge 0 ] 2>/dev/null || counted=0
+}
+
+# Start a review round, after pre-commit-check passed: number the round and
+# start its audit folder.
+start_drafts_round() {
+  local prev_runs
+  prev_runs="$(cat "$runs_file" 2>/dev/null || echo 0)"
+  [ "$prev_runs" -ge 0 ] 2>/dev/null || prev_runs=0
+  run=$((prev_runs + 1))
+  printf '%s\n' "$run" > "$runs_file"
+  start_audit
+}
+
+# Text for Codex's prompts: which files are drafts and where to read them.
+build_drafts_prompt_text() {
+  local i=0 lines=""
+  while [ "$i" -lt "${#draft_paths[@]}" ]; do
+    lines="${lines}${draft_paths[$i]}  ${staged_dir}/${draft_paths[$i]}"$'\n'
+    touched_files="${touched_files}"$'\n'"${draft_paths[$i]} (staged draft: read it from ${staged_dir}/${draft_paths[$i]})"
+    i=$((i + 1))
+  done
+  drafts_note="
+Some files in this change are staged drafts that are not on disk yet. Each line below gives the target path, then the draft path. Read the target's new content from the draft path. Resolve relative references in it (imports, url(), href, src) from the target path. Report findings against the target path, with line numbers in the draft. The diff holds the uncommitted change on disk first, then one diff per draft, from the target's current content to the draft. Do not change any file except the JSON file you are told to write.
+${lines}"
+}
+
+# pre-commit-check runs on the drafts before each review round. It finds files
+# by scanning the folder it runs in and skips gitignored paths, so it cannot see
+# the drafts in .web-xp-drafts/. It runs instead in a temporary folder that
+# holds each in-scope changed file at its path: the uncommitted file on disk,
+# replaced by its draft when there is one. Files the change does not touch are
+# not in the folder, so their old problems do not stop the review.
+#
+# When pre-commit-check reports a problem, no review round starts and Codex
+# does not run. Claude gets the report to fix. The report is kept in
+# .web-xp-drafts/reviews/<time>-pre-commit-check.txt.
+run_pre_commit_check() {
+  local check_dir changed rel rc report
+  check_dir="$(mktemp -d)"
+  changed="$(mktemp)"
+
+  # The in-scope files changed on disk (tracked or new).
+  { git diff --name-only -z HEAD 2>/dev/null; git ls-files --others --exclude-standard -z 2>/dev/null; } \
+    | bash "$scope_filter" > "$changed"
+  while IFS= read -r -d '' rel; do
+    if [ -f "$rel" ]; then
+      mkdir -p "$check_dir/$(dirname "$rel")"
+      cp "$rel" "$check_dir/$rel"
+    fi
+  done < "$changed"
+
+  # The drafts, in place of the files on disk.
+  for rel in "${draft_paths[@]}"; do
+    mkdir -p "$check_dir/$(dirname "$rel")"
+    cp "$staged_dir/$rel" "$check_dir/$rel"
+  done
+
+  # Run it. Keep the report only when it reports problems.
+  rc=0
+  mkdir -p "$(drafts_reviews_dir "$top")"
+  report="$(drafts_reviews_dir "$top")/$(date -u +%Y%m%dT%H%M%SZ)-pre-commit-check.txt"
+  ( cd "$check_dir" && bash "$pre_commit_check" ) > "$report" 2>&1 || rc=$?
+  rm -rf "$check_dir" "$changed"
+  if [ "$rc" -eq 0 ]; then
+    rm -f "$report"
+    return 0
+  fi
+
+  echo "── pre-commit-check reported problems in the staged change. Codex did not run. ──"
+  cat "$report"
+  echo
+  echo "Next steps:"
+  echo "  - Fix each FAIL above: send a Write or Edit for the file; the hook applies it to the staged draft. Then run: bash ${script_dir}/code-loop.sh --drafts \"${top}\""
+  echo "  - Codex reviews the drafts once pre-commit-check passes."
+  exit 0
+}
+
+# After Codex runs: check the drafts were not changed, count the round, then
+# end the loop or ask for the next round.
+finish_drafts_round() {
+  local count open_tmp returning
+  if ! drafts_unchanged; then
+    write_audit_record "failed: a draft changed during the review"
+    echo "A staged draft changed while Codex reviewed it. The review is not valid — handing back to you. Stage the drafts again and re-run."
+    exit 3
+  fi
+  cp "$out" "$review_dir/findings.json"
+  count="$(jq 'length' "$out")"
+  open_tmp="$(mktemp)"
+
+  # Count this round only when a finding from the previous round came back.
+  returning="$(findings_returning "$last_file" "$out")"
+  if [ "$returning" -gt 0 ]; then
+    counted=$((counted + 1))
+    printf '%s\n' "$counted" > "$rounds_file"
+  fi
+
+  # Agree: no open findings.
+  if [ "$count" -eq 0 ]; then
+    echo "[]" > "$last_file"
+    rm -f "$ask_marker"
+    write_audit_record "clean"
+    record_loop_end clean
+    echo "── Review loop ended: Codex agrees — no findings (run ${run}) ──"
+    print_apply_steps
+    exit 0
+  fi
+  cp "$out" "$last_file"
+  cp "$out" "$open_tmp"
+
+  # A question for the user: the ask-user marker ends the loop only when this
+  # run's findings are ready for the user (a user decision, and no finding
+  # Claude can fix). The marker is used up either way.
+  if [ -f "$ask_marker" ]; then
+    rm -f "$ask_marker"
+    if findings_ready_for_user "$out"; then
+      end_loop_open "a question for the user" "$open_tmp"
+    fi
+    echo "  the ask-user marker was removed and did not end the loop: it ends the loop only when an open finding is a user decision and no open finding is one you can fix"
+  fi
+
+  # The round limit. A run after the limit was reached also ends here, with
+  # the findings of this run.
+  if [ "$counted" -ge "$findings_round_limit" ]; then
+    end_loop_open "the round limit (${counted} counted rounds)" "$open_tmp"
+  fi
+
+  # Next round.
+  rm -f "$(drafts_state_file "$top" drafts-reviewed)"
+  write_audit_record "findings (${count})"
+  echo
+  echo "── Codex run ${run} on the staged drafts: ${count} finding(s); counted rounds: ${counted} of ${findings_round_limit} ──"
+  findings_for_claude "$out"
+  echo
+  echo "Next steps:"
+  echo "  - Fix each finding. Codex's proposed fix is under it. Send a Write or Edit for the file; the hook applies it to the staged draft. Then run: bash ${script_dir}/code-loop.sh --drafts \"${top}\""
+  echo "  - If you think a finding is wrong, write a concrete reason to ${resp_file}: a quote from the standard, or a concrete case. Codex checks it next round."
+  echo "  - If you object to a proposed fix because of its cost, first look for a cheaper fix that meets the rule, and apply it if there is one. If there is none, write the cost to ${resp_file} as facts Codex can check: added files, network requests, bytes, or other code the fix changes. Any other reason does not count."
+  echo "  - To defer, follow the deferral steps in ${resp_file}, as in a normal review."
+  echo "  - A finding marked as a user decision is the user's to decide. When every open finding is a user decision, a dispute Codex could not refute, or a trade-off, create ${ask_marker} and re-run: Codex reviews the drafts as they are now, the loop ends, and the user sees the open findings."
+  echo "  - A round counts toward the limit of ${findings_round_limit} only when a finding from the previous round comes back."
+  exit 0
+}
+
 # --- review ---
 
 # Round tracking + state, shared with the Stop hook (review-stop-hook.sh). These
@@ -423,7 +778,10 @@ gitdir="$(git rev-parse --git-dir 2>/dev/null || echo .git)"
 round_file="${gitdir}/.web-xp-review-round"
 hash_file="${gitdir}/.web-xp-review-hash"
 findings_file="${gitdir}/.web-xp-review-findings"
-resp_file="${gitdir}/.web-xp-review-responses.md"
+# Claude's responses to findings are in a gitignored file at the worktree root,
+# not in the git dir: Claude Code asks before every write under .git/, and
+# install.sh lets Write and Edit change this one file without asking.
+resp_file="$(git rev-parse --show-toplevel)/.web-xp-review-responses.md"
 ask_marker="${gitdir}/.web-xp-review-ask-user"
 
 # Codex's streamed reasoning goes to this log, and to the screen too unless
@@ -437,7 +795,11 @@ codex_log="${gitdir}/.web-xp-codex-last.log"
 # pipefail is set, so the pipeline's exit status is Codex's own and callers read
 # the exit code exactly as before. REVIEW_LOOP_VERBOSE=0 hides the stream (it
 # still reaches the log) to keep an agent's context smaller.
-verbose="${REVIEW_LOOP_VERBOSE:-1}"
+# In drafts mode Claude runs this script in its own turn, so the stream is
+# hidden by default to keep Claude's context small.
+verbose_default=1
+[ "$drafts_mode" -eq 1 ] && verbose_default=0
+verbose="${REVIEW_LOOP_VERBOSE:-$verbose_default}"
 show_codex() {
   if [ "$verbose" = "1" ]; then
     tee -a "$codex_log"
@@ -450,8 +812,21 @@ prev_round="$(cat "$round_file" 2>/dev/null || echo 0)"
 [ "$prev_round" -ge 0 ] 2>/dev/null || prev_round=0
 round=$((prev_round + 1))
 
-echo "── Handoff to Codex · round ${round} — reviewing your uncommitted change (git diff HEAD plus any new files) ──"
+# Drafts mode: collect the drafts and set this change's round. This can end the
+# loop with no Codex run.
+if [ "$drafts_mode" -eq 1 ]; then
+  prepare_drafts_round
+  run_pre_commit_check
+  start_drafts_round
+  echo "── Handoff to Codex · run ${run} — reviewing the staged drafts with your uncommitted change ──"
+else
+  echo "── Handoff to Codex · round ${round} — reviewing your uncommitted change (git diff HEAD plus any new files) ──"
+fi
 bash "$diff_builder" > "$diff_file" || { echo "could not build the change set (git error) — handing back to you"; exit 2; }
+if [ "$drafts_mode" -eq 1 ]; then
+  append_draft_diffs || { echo "could not build the diff of the staged drafts — handing back to you"; exit 2; }
+  cp "$diff_file" "$review_dir/change.diff"
+fi
 # Hash the raw bytes, the same command the Stop hook uses, so the two never
 # disagree because of input filters (e.g. core.autocrlf).
 diff_hash="$(git hash-object --no-filters --stdin < "$diff_file")" || { echo "could not hash the change — handing back to you"; exit 2; }
@@ -492,10 +867,11 @@ fi
 if [ -f "$resp_file" ]; then
   echo "  feeding Codex Claude's responses from the last round"
   context="${context}
-In a prior round you raised findings. Claude has responded below. Re-review the current change accordingly: if you accept a response, do not re-raise that finding; if you still disagree, raise it again and address Claude's point; if Claude asks how a problem is reached, put a concrete accidental-trigger scenario in that finding's \"trigger\" field.
+In a prior round you raised findings. Claude has responded below. Re-review the current change accordingly: if you accept a response, do not re-raise that finding; if you still disagree, raise it again and address Claude's point; if Claude asks how a problem is reached, explain it in the finding's \"problem\". When Claude disputes a finding with a concrete reason (a quote from the standard or a concrete case), check that reason. If you can show it is wrong, raise the finding again and say why. If you cannot show it is wrong and still think the finding holds, raise it again with \"dispute\" set to \"unrefuted\". When Claude objects to your proposed fix because of its cost, the cost must be facts you can check: added files, network requests, bytes, or other code the fix changes. Check each fact. Then do one of three things: propose a cheaper fix that meets the rule (in \"fix\"); drop the finding; or keep it. Set \"dispute\" to \"trade-off\", with the confirmed cost facts in \"cost\", only when you confirmed the facts, no cheaper fix meets the rule, and you keep the finding. A reason that is not a quote from the standard, a concrete case, or a checkable cost does not count: raise the finding again with \"dispute\" empty.
 $(cat "$resp_file")
 "
 fi
+[ "$drafts_mode" -eq 1 ] && build_drafts_prompt_text
 
 # General pass: the whole standard, over the whole change, judging each touched
 # construct as a whole. Do NOT pre-fill a clean value — if Codex fails or writes
@@ -506,9 +882,10 @@ general_rc=0
 [ "$verbose" = "1" ] && echo "── Codex · reviewing the change ──"
 codex exec --skip-git-repo-check -s workspace-write "Read ${standard}. The change under review is the unified diff in ${diff_file}. It touches these code files:
 ${touched_files}
+${drafts_note}
 Read each of those files in full from the working tree, then review the change against that standard. Apply Touched-Construct Ownership: for every construct the diff touches — a function, a component, a selector block — judge the WHOLE construct against the standard, not only the lines that changed, so a changed line left inside a nonconforming construct is caught. Do NOT flag constructs the diff does not touch, or the rest of a file; a construct touched only to update a reference (a renamed symbol's call sites, an import path) needs only that reference correct, not a whole-construct audit. Keep each fix proportionate and local — a rename, an extraction, a dead branch. A touched construct with no dependencies outside this task — no code outside this change that the fix would have to change — is brought into conformance in this change; do not offer to defer it. When a touched construct has dependencies outside this task, say in the finding's \"fix\" to extract the shared base into the module or file that owns it and apply it to the constructs in this change; only the other constructs may move onto it later, under a separate issue.
 ${context}
-Write ONLY a JSON array to ${general}. Each element: {\"file\":\"\",\"line\":0,\"rule\":\"\",\"problem\":\"\",\"fix\":\"\",\"trigger\":\"\"}. In \"trigger\", when a finding's seriousness depends on how it is reached, describe how it could happen in normal use, especially by accident; use \"\" for a clear-cut rule violation. Use [] when there are no violations. Put nothing else in that file." < /dev/null 2>&1 | show_codex || general_rc=$?
+Write ONLY a JSON array to ${general}. Each element: {\"file\":\"\",\"line\":0,\"rule\":\"\",\"problem\":\"\",\"fix\":\"\",\"trigger\":\"\",\"dispute\":\"\",\"cost\":\"\"}. In \"fix\", state the fix you propose: the exact change to make, so Claude can apply it with the least work. In \"trigger\", only when whether the finding is a problem depends on the use-case or product intent, which is the user's decision, describe how it could happen in normal use, especially by accident; use \"\" for every finding Claude can fix by following the standard. In \"dispute\", use \"unrefuted\" or \"trade-off\" only as described for Claude's responses; otherwise \"\". In \"cost\", put the confirmed cost facts of a trade-off; otherwise \"\". Use [] when there are no violations. Put nothing else in that file." < /dev/null 2>&1 | show_codex || general_rc=$?
 if [ "$general_rc" -ne 0 ]; then
   echo "general reviewer did not complete (exit ${general_rc}) — handing back to you (see ${codex_log})"
   exit 3
@@ -522,6 +899,9 @@ run_deferral_pass
 run_naming_pass
 jq -s '.[0] + .[1] + .[2]' "$general" "$deferral_findings" "$naming_findings" > "$out"
 
+# Drafts mode ends here: it keeps its own state, apart from the on-disk review.
+[ "$drafts_mode" -eq 1 ] && finish_drafts_round
+
 count="$(jq 'length' "$out")"
 
 # Record what Codex reviewed so the hook can gate Claude's finish on it.
@@ -530,6 +910,8 @@ echo "$diff_hash" > "$hash_file"      2>/dev/null || true
 echo "$count"     > "$findings_file"  2>/dev/null || true
 
 if [ "$count" -eq 0 ]; then
+  # A clean change ends the Stop hook's round count for it.
+  rm -f "${gitdir}/.web-xp-review-blocks" 2>/dev/null || true
   echo "── Codex round ${round} response: clean — no findings ──"
   echo "Codex is satisfied. If you are confident the work meets the requirement, present it to the user."
   [ "$ledger_unapproved" -eq 1 ] && echo "The review-exclusions ledger has unapproved changes; finish.sh will not merge them. Show the user the ledger change and ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal; never write the approval yourself."
@@ -538,11 +920,11 @@ fi
 
 echo
 echo "── Codex round ${round} response: ${count} finding(s) ──"
-jq -r '.[] | "  \(.file):\(.line) [\(.rule)] \(.problem)" + (if (.trigger // "") != "" then "\n      how it happens: " + .trigger else "" end)' "$out"
+findings_for_claude "$out"
 echo
 echo "Next steps:"
-echo "  - Fix each finding you agree with, then run this script again (round $((round + 1)))."
-echo "  - To dispute a finding, or to ask how it is triggered, write your reasoning to ${resp_file} and re-run; Codex will reconsider and, if asked, describe the accidental-trigger scenario."
+echo "  - Fix each finding. Codex's proposed fix is under it. Then run this script again (round $((round + 1)))."
+echo "  - If you think a finding is wrong, write a concrete reason to ${resp_file}: a quote from the standard, or a concrete case. Codex checks it next round."
 echo "  - To defer, in this order, each in ${resp_file}, each waiting for Codex's approval: prove scope creep, and nothing else (the dependencies outside this task, with file and line, that the fix would have to change); under the id Codex gives, propose the refactoring for this change and draft the issue; apply the local fix and refactor and report it under the id, with no issue; redraft the issue if the fix changed anything; then file the issue, including the patch and details, and give the id, the issue link, and its text. Codex opens the link to check it."
 echo "  - For a finding whose answer depends on the use-case or product intent, do not fix or dismiss it yourself: describe how it could happen by accident, then create ${ask_marker} and stop to ask the user. Write their decision and the reason in prd/review-exclusions.md, then ask them to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal. The entry has no effect until they do."
 [ "$ledger_unapproved" -eq 1 ] && echo "  - The review-exclusions ledger has unapproved changes. Codex reviewed as if they were absent. Ask the user to run ~/.web-xp/bin/web-xp-approve-exclusions in their own terminal; never write the approval yourself."

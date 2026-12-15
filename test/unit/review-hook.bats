@@ -95,14 +95,25 @@ EOF
   [ -z "$output" ]
 }
 
-@test "stop hook hands off the open findings once the round cap is reached" {
+@test "stop hook shows the user the labeled open findings once the round limit is reached" {
   BIN="$TMP_HOME/bin"; mkdir -p "$BIN"
   for t in bash cat jq git grep rm mktemp sed head; do
     p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$BIN/$t"
   done
-  # a mock codex so the hook clears its capability check; it is never invoked,
-  # because the cap short-circuits before the review would run.
-  printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/codex"; chmod +x "$BIN/codex"
+  # A mock codex that reviews the code as it is now: the general pass reports
+  # one finding the last run did not have; the other passes report none.
+  cat > "$BIN/codex" <<'STUB'
+#!/usr/bin/env bash
+prompt="$*"
+out="$(printf '%s\n' "$prompt" | grep -oE 'JSON array to [^ ]+' | head -1 | sed -E 's/^JSON array to //; s/[.;,]$//')"
+[ -n "$out" ] || exit 0
+case "$prompt" in
+  *"The change under review"*) printf '%s' '[{"file":"a.js","line":2,"rule":"Y","problem":"still wrong now","fix":"do z","trigger":""}]' > "$out" ;;
+  *) printf '%s' '[]' > "$out" ;;
+esac
+exit 0
+STUB
+  chmod +x "$BIN/codex"
   mkdir -p "$TMP_HOME/.web-xp"; : > "$TMP_HOME/.web-xp/code-guidelines.md"
   proj="$TMP_HOME/proj"; mkdir -p "$proj"
   (
@@ -115,17 +126,56 @@ EOF
     git -c user.email=t@t -c user.name=t commit -qm base
     printf 'const b = 2;\n' >> a.js
   )
-  # pre-seed the counter at the cap and the last run's findings
+  # pre-seed the counter at the limit, and a finding from the last run that
+  # Claude has fixed since
   echo 3 > "$proj/.git/.web-xp-review-blocks"
-  printf '[{"file":"a.js","line":2,"rule":"X","problem":"bad"}]' > "$proj/.git/.web-xp-review-findings.json"
+  printf '[{"file":"a.js","line":2,"rule":"X","problem":"already fixed","fix":"do y","trigger":""}]' > "$proj/.git/.web-xp-review-findings.json"
+  state="$TMP_HOME/state"; mkdir -p "$state"
+  echo "$proj" > "$state/s1.wt"
+  # code-loop.sh needs more tools than the list above, so the system folders are
+  # on PATH after the mock codex.
+  run env -i HOME="$TMP_HOME" PATH="$BIN:/usr/bin:/bin" WEB_XP_STATE_DIR="$state" WEB_XP_CG="$TMP_HOME/.web-xp/code-guidelines.md" \
+    bash "$REPO_ROOT/tools/review-stop-hook.sh" <<< '{"session_id":"s1","cwd":"'"$proj"'"}'
+  [ "$status" -eq 0 ]
+  assert_output_matches 'the round limit'
+  # Findings shown to the user come from a review of the code as it is at
+  # handoff, not from the last run.
+  assert_output_matches '\[not fixed by Claude\] a.js:2 \[Y\] still wrong now'
+  assert_output_matches 'proposed fix: do z'
+  assert_output_not_matches 'already fixed'
+  assert_output_not_matches 'with the user'
+  # the count is kept: a later turn on the same change does not get more rounds
+  [ "$(cat "$proj/.git/.web-xp-review-blocks")" = "3" ]
+  run env -i HOME="$TMP_HOME" PATH="$BIN:/usr/bin:/bin" WEB_XP_STATE_DIR="$state" WEB_XP_CG="$TMP_HOME/.web-xp/code-guidelines.md" \
+    bash "$REPO_ROOT/tools/review-stop-hook.sh" <<< '{"session_id":"s1","cwd":"'"$proj"'"}'
+  [ "$status" -eq 0 ]
+  assert_output_matches 'the round limit'
+}
+
+@test "stop hook clears the round count once the change is committed" {
+  BIN="$TMP_HOME/bin"; mkdir -p "$BIN"
+  for t in bash cat jq git grep rm mktemp sed head tr; do
+    p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$BIN/$t"
+  done
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$BIN/codex"; chmod +x "$BIN/codex"
+  mkdir -p "$TMP_HOME/.web-xp"; : > "$TMP_HOME/.web-xp/code-guidelines.md"
+  proj="$TMP_HOME/proj"; mkdir -p "$proj"
+  (
+    cd "$proj"
+    git init -q
+    git symbolic-ref HEAD refs/heads/main
+    : > CLAUDE.md
+    printf 'const a = 1;\n' > a.js
+    git -c user.email=t@t -c user.name=t add -A
+    git -c user.email=t@t -c user.name=t commit -qm base
+  )
+  echo 3 > "$proj/.git/.web-xp-review-blocks"
   state="$TMP_HOME/state"; mkdir -p "$state"
   echo "$proj" > "$state/s1.wt"
   run env -i HOME="$TMP_HOME" PATH="$BIN" WEB_XP_STATE_DIR="$state" \
     bash "$REPO_ROOT/tools/review-stop-hook.sh" <<< '{"session_id":"s1","cwd":"'"$proj"'"}'
   [ "$status" -eq 0 ]
-  assert_output_matches 'handing off'
-  assert_output_matches 'a.js:2'
-  # the counter resets so the next change starts fresh
+  [ -z "$output" ]
   [ ! -f "$proj/.git/.web-xp-review-blocks" ]
 }
 

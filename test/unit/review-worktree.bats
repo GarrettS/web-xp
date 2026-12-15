@@ -138,28 +138,30 @@ touch_hook() {
 # deferral and naming passes (their prompts carry "verdict") get []. So code-loop
 # returns findings rather than failing, as the ask-user escape tests need (the empty
 # setup stub makes the review fail instead).
+#   $1 stub folder, $2 the trigger the finding carries (default "": a finding
+#   Claude can fix)
 make_findings_codex() {
   local dir="$1"; mkdir -p "$dir"
-  cat > "$dir/codex" <<'STUB'
+  cat > "$dir/codex" <<STUB
 #!/usr/bin/env bash
-prompt="$*"
-out="$(printf '%s\n' "$prompt" | grep -oE 'JSON array to [^ ]+' | head -1 | sed -E 's/^JSON array to //; s/[.;,]$//')"
-[ -n "$out" ] || exit 0
-case "$prompt" in
-  *verdict*) printf '%s' '[]' > "$out" ;;
-  *) printf '%s' '[{"file":"a.js","line":1,"rule":"Test rule","problem":"p","fix":"f","trigger":""}]' > "$out" ;;
+prompt="\$*"
+out="\$(printf '%s\n' "\$prompt" | grep -oE 'JSON array to [^ ]+' | head -1 | sed -E 's/^JSON array to //; s/[.;,]\$//')"
+[ -n "\$out" ] || exit 0
+case "\$prompt" in
+  *verdict*) printf '%s' '[]' > "\$out" ;;
+  *) printf '%s' '[{"file":"a.js","line":1,"rule":"Test rule","problem":"p","fix":"f","trigger":"${2:-}"}]' > "\$out" ;;
 esac
 exit 0
 STUB
   chmod +x "$dir/codex"
 }
 
-@test "the ask-user marker lets the stop pass once and is consumed" {
+@test "the ask-user marker ends the turn for a user decision and shows the labeled finding" {
   make_repo "$TMP/main"
   git -C "$TMP/main" worktree add -q -b feat "$TMP/feat"
   printf 'const b = 2;\n' >> "$TMP/feat/a.js"
   echo "$TMP/feat" > "$STATE/s1.wt"
-  make_findings_codex "$TMP/askbin"
+  make_findings_codex "$TMP/askbin" "a buyer with two carts"
 
   gd="$(git -C "$TMP/feat" rev-parse --absolute-git-dir)"
   : > "$gd/.web-xp-review-ask-user"            # the agent's request to stop and ask
@@ -167,9 +169,58 @@ STUB
   run env HOME="$HOME_DIR" PATH="$TMP/askbin:$BIN:$PATH" WEB_XP_STATE_DIR="$STATE" \
     bash "$STOP_HOOK" <<< '{"session_id":"s1","cwd":"'"$TMP/main"'"}'
   [ "$status" -eq 0 ]
-  [ -z "$output" ]                             # stop allowed, no block emitted
+  echo "$output" | jq -e '.decision == null' >/dev/null    # stop allowed
+  echo "$output" | jq -e '.systemMessage | test("\\[user decision\\] a.js:1")' >/dev/null
   [ ! -f "$gd/.web-xp-review-ask-user" ]       # marker consumed (one request per use)
   [ "$(cat "$gd/.web-xp-review-asks")" = "1" ] # escape counted
+}
+
+@test "the ask-user marker does not end the turn when no open finding is a user decision" {
+  make_repo "$TMP/main"
+  git -C "$TMP/main" worktree add -q -b feat "$TMP/feat"
+  printf 'const b = 2;\n' >> "$TMP/feat/a.js"
+  echo "$TMP/feat" > "$STATE/s1.wt"
+  make_findings_codex "$TMP/askbin"
+
+  gd="$(git -C "$TMP/feat" rev-parse --absolute-git-dir)"
+  : > "$gd/.web-xp-review-ask-user"
+
+  run env HOME="$HOME_DIR" PATH="$TMP/askbin:$BIN:$PATH" WEB_XP_STATE_DIR="$STATE" \
+    bash "$STOP_HOOK" <<< '{"session_id":"s1","cwd":"'"$TMP/main"'"}'
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.decision == "block" and (.reason | test("did not end the turn"))' >/dev/null
+  [ ! -f "$gd/.web-xp-review-ask-user" ]
+}
+
+@test "the Stop hook counts a round only when a finding comes back" {
+  make_repo "$TMP/main"
+  git -C "$TMP/main" worktree add -q -b feat "$TMP/feat"
+  printf 'const b = 2;\n' >> "$TMP/feat/a.js"
+  echo "$TMP/feat" > "$STATE/s1.wt"
+  make_findings_codex "$TMP/askbin"
+  gd="$(git -C "$TMP/feat" rev-parse --absolute-git-dir)"
+
+  stop() {
+    run env HOME="$HOME_DIR" PATH="$TMP/askbin:$BIN:$PATH" WEB_XP_STATE_DIR="$STATE" \
+      bash "$STOP_HOOK" <<< '{"session_id":"s1","cwd":"'"$TMP/main"'"}'
+  }
+  # First run: every finding is new, so the round does not count.
+  stop
+  echo "$output" | jq -e '.decision == "block" and (.reason | test("fix: f"))' >/dev/null
+  [ ! -f "$gd/.web-xp-review-blocks" ]
+  # The last run had a different finding: this run's finding is new again.
+  printf '[{"file":"a.js","line":1,"rule":"Other rule","problem":"q","fix":"g","trigger":""}]' > "$gd/.web-xp-review-findings.json"
+  stop
+  [ ! -f "$gd/.web-xp-review-blocks" ]
+  # The same finding comes back three times: rounds one, two, three.
+  stop
+  [ "$(cat "$gd/.web-xp-review-blocks")" = "1" ]
+  stop
+  [ "$(cat "$gd/.web-xp-review-blocks")" = "2" ]
+  echo "$output" | jq -e '.decision == "block"' >/dev/null
+  stop
+  [ "$(cat "$gd/.web-xp-review-blocks")" = "3" ]
+  echo "$output" | jq -e '.decision == null and (.systemMessage | test("round limit") and test("\\[not fixed by Claude\\]"))' >/dev/null
 }
 
 @test "a completed review with findings and no marker still blocks" {

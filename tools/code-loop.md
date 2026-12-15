@@ -116,17 +116,121 @@ preconditions → build change (diff + new files) → general pass ─┐
    trigger scenario when present), and the next-step options; or `clean` if
    empty. Exit `0`. Nothing is edited.
 
+## Staged drafts
+
+`code-loop.sh --drafts <worktree>` reviews a change before the user sees it. In
+manual permission mode, the Write or Edit prompt shows the user the new code.
+Claude Code runs PreToolUse hooks before that prompt, so a hook stages the code
+and the review runs first.
+
+1. **Stage.** `review-draft-hook.sh` runs on each Write, Edit, MultiEdit, and
+   NotebookEdit call. For an in-scope file (`review-scope.sh`) in a Web XP
+   project with review on, it builds the file the call would write, saves it as
+   a draft in `<worktree>/.web-xp-drafts/staged/<path>`, and blocks the call
+   with a message that the draft is staged, not rejected. An Edit applies to the
+   staged draft when there is one, else to the file on disk. A MultiEdit, a
+   NotebookEdit, or a call the hook cannot read is blocked with a message to use
+   Write or Edit. A call that writes into `.web-xp-drafts/` is refused.
+2. **Review.** Before each review round, `--drafts` runs `pre-commit-check`
+   (`bin/pre-commit-check.sh`, next to `tools/`) on the change, with each draft
+   in place of its file on disk. It runs in a temporary folder that holds only
+   the in-scope changed files, because it scans the folder it runs in and skips
+   gitignored paths such as `.web-xp-drafts/`. If it reports a problem, no
+   review round starts and Codex does not run: Claude gets the report to fix,
+   and the report is kept in
+   `.web-xp-drafts/reviews/<time>-pre-commit-check.txt`. Once it passes,
+   `--drafts` reviews every in-scope staged draft with the uncommitted change
+   on disk, in one Codex run. The diff holds the uncommitted
+   change, then one diff per draft from the target's current content to the
+   draft. Both diff labels name the target path, so finding lines point at the
+   target. Codex gets the draft path to read and the target path to resolve
+   relative references. The general, deferral, and naming passes, the ledger,
+   and the responses file work as in a normal review. The script hashes each
+   draft before the Codex run and checks the hashes after, because Codex runs
+   with `-s workspace-write`; a changed draft fails the review (exit `3`).
+   Codex's streamed reasoning goes only to the log unless
+   `REVIEW_LOOP_VERBOSE=1`.
+3. **What reaches the user.** Each finding carries Codex's proposed fix
+   (`fix`). A finding reaches the user only as one of four kinds
+   (`review-findings.sh` has the rules):
+   - user decision: Codex filled `trigger`, which it does only when whether the
+     finding is a problem depends on the use-case or product intent;
+   - dispute Codex could not refute: Claude gave a concrete reason in the
+     responses file (a quote from the standard, or a concrete case), Codex
+     checked it and could not show it wrong, and set `dispute` to `unrefuted`;
+   - trade-off: Claude objected to the proposed fix because of its cost. Claude
+     first looks for a cheaper fix that meets the rule and applies it if there
+     is one. If there is none, Claude states the cost as facts Codex can check:
+     added files, network requests, bytes, or other code the fix changes. Codex
+     checks the facts, then proposes a cheaper fix, drops the finding, or keeps
+     it. When Codex confirmed the facts, no cheaper fix exists, and Codex keeps
+     the finding, it sets `dispute` to `trade-off` and puts the facts in
+     `cost`. The user sees the rule and the cost facts. A trade-off mark
+     without cost facts does not count;
+   - not fixed by Claude: still open at the round limit.
+
+   A reason that is not a quote from the standard, a concrete case, or a
+   checkable cost does not count. Any other finding is Claude's to fix and keeps
+   the loop going.
+4. **Round limit.** A round counts only when a finding from the previous round
+   comes back (same file and same rule). A round in which Codex reports only new
+   findings does not count. The limit is three counted rounds per change. A new
+   change starts at zero; a user message or a new turn does not reset the count.
+5. **End of the loop.** The loop for one change, one set of staged drafts, ends
+   with a result:
+   - agree: Codex returns no findings;
+   - a question for the user: Claude created the ask-user marker
+     (`<git-dir>/.web-xp-review-ask-user`), at least one open finding is a user
+     decision, and every open finding is a user decision, a dispute Codex could
+     not refute, or a trade-off. Otherwise the marker is removed and the loop
+     goes on;
+   - the round limit. A later run on the same change ends the same way, with
+     the findings of that run.
+
+   Every ending is decided after Codex runs on the drafts as they are now, so
+   the findings the user sees come from a review of the version Claude applies.
+   On every ending but agree, the drafts are recorded as not reviewed clean, and
+   the user sees each open finding in Codex's words, labeled with its kind.
+6. **Apply.** When the loop ends, the script records each draft's hash in the
+   state directory. Claude repeats each call: one Edit against the file on disk
+   for an existing file, or one Write for a new file, whose result equals the
+   draft. The hook gives that call no decision, so it reaches the user's normal
+   permission prompt. When the loop ended with findings, the hook adds a
+   `systemMessage` that lists them for the user, labeled with their kinds. A
+   call that matches no reviewed draft is staged, and the staged set is reviewed
+   again.
+
+A change ends when every staged draft equals its file on disk. The next draft
+staged after that starts a new change.
+
+Each Codex run keeps an audit folder,
+`<worktree>/.web-xp-drafts/reviews/<time>-round-<n>/`, numbered by run: the
+drafts as reviewed, `change.diff`, `findings.json`, and `record.txt` (time, run,
+counted rounds, decision, and each file with its draft's hash). `web-xp-on` adds
+`.web-xp-drafts/` to `.gitignore`, so `git worktree remove` deletes the folder
+with the worktree. `install.sh` adds deny rules for Edit and Write in
+`.web-xp-drafts/`.
+
+`review-bash-hook.sh` runs before and after each Bash command. Before, it saves
+a hash of the `review-diff.sh` output for the worktree of the call's `cwd`,
+under the call's `tool_use_id`. After, it compares. A changed hash means the
+command changed uncommitted app code outside the review: the hook tells Claude
+to run the review before continuing and tells the user which files changed.
+`git checkout` and `git merge` move HEAD and the files together and leave the
+hash unchanged. A command that is one run of `code-loop.sh` is not checked.
+
 ## Discussion
 
 Findings are not only fixed or silently ignored. The loop carries the exchange
 with the reviewer, so a dispute, a deferral, or an out-of-scope decision is
 resolved in one place instead of a side channel:
 
-- **Dispute, or ask how a finding is triggered.** Write your reasoning to the
-  review-responses file (`<git-dir>/.web-xp-review-responses.md`) and re-run. The
-  next round feeds it to Codex, which either withdraws the finding or — if you
-  asked how it is reached — fills in the finding's `trigger` field with a
-  concrete accidental scenario so you can judge it.
+- **Dispute, or ask how a finding is triggered.** Write a concrete reason to the
+  review-responses file (`.web-xp-review-responses.md` at the worktree root) —
+  a quote from the standard, or a test case — and re-run. The next round feeds
+  it to Codex, which withdraws the finding, raises it again with the reason it
+  is wrong, or raises it again marked as a dispute it could not refute. If you
+  asked how a finding is reached, Codex explains it in the finding.
 - **Refactor, or prove the scope is larger.** When Codex flags a touched
   construct, Claude refactors it in this change, or proves to Codex that the
   refactor would propagate changes outside the scope of this task. A touched
@@ -183,9 +287,10 @@ resolved in one place instead of a side channel:
   not approved. The agent can write the ledger; without the approval, one false
   entry would switch off review of the code it names. (Only the general pass
   reads the ledger today; see [Limitations](#limitations).)
-- **Stop to ask the user.** When a finding needs the user, create
-  `<git-dir>/.web-xp-review-ask-user`. The Stop hook then lets the turn end so
-  Claude can ask, instead of blocking until Codex is clean.
+- **Stop to ask the user.** When an open finding is a user decision and no open
+  finding is one Claude can fix, create `<git-dir>/.web-xp-review-ask-user`. The
+  loop, or the Stop hook, then ends so Claude can ask. In any other case the
+  marker is removed and the loop goes on.
 
 ## State
 
@@ -195,11 +300,17 @@ committed):
 - `.web-xp-review-round` — the round number.
 - `.web-xp-review-hash` — the raw-byte hash of the change Codex last reviewed.
 - `.web-xp-review-findings` — the finding count from that review.
-- `.web-xp-review-blocks` — the Stop hook's block counter (its escape cap).
-- `.web-xp-review-responses.md` — your responses to findings (you write this).
+- `.web-xp-review-blocks` — the Stop hook's counted rounds on this change.
+- `.web-xp-review-findings.json` — the findings of the Stop hook's last run,
+  used to tell whether a finding comes back.
 - `.web-xp-review-ask-user` — the marker that lets the turn end to ask the user.
 - `.web-xp-codex-last.log` — Codex's streamed reasoning, kept off-screen;
   consulted only when a pass returns invalid output.
+
+Claude writes its responses to findings in `.web-xp-review-responses.md` at the
+worktree root. Claude Code asks before every write under `.git/`, so the file is
+in the worktree: `web-xp-on` adds it to `.gitignore`, and `install.sh` adds
+allow rules so Write and Edit change it without asking.
 
 Ledger approvals are kept outside the worktree, in the state directory
 (`${WEB_XP_STATE_DIR:-~/.web-xp/state}`), keyed by the repo's main worktree path
@@ -215,15 +326,46 @@ so every worktree of a repo shares them:
   and final draft, each with its time. Written only by the deferral pass.
   `worktree-key` is the worktree's path with `/` replaced by `%`.
 
+The review state of staged drafts is in the same directory, keyed by worktree
+(`review-drafts.sh` names each file):
+
+- `<worktree-key>.drafts-reviewed` — one line per reviewed draft: `clean` or
+  `open` (not reviewed clean), the draft's blob hash, and its path. The staging
+  hook matches apply calls against it.
+- `<worktree-key>.drafts-open.json` — the findings for the user when the loop
+  ended with findings.
+- `<worktree-key>.drafts-rounds` — the counted rounds in this change.
+- `<worktree-key>.drafts-runs` — the Codex runs in this change; it numbers the
+  audit folders.
+- `<worktree-key>.drafts-last.json` — the last round's findings, used to tell
+  whether a finding comes back.
+
 ## Stop hook
 
-`review-stop-hook.sh` is a Claude Code Stop hook. It runs no review itself — it
-is a gate. When Claude tries to finish a turn with uncommitted code changes
-(tracked or new) in a Web XP project, it checks the state above; if the current
-change does not have a clean Codex review, it blocks the stop and tells Claude to
-run this loop and summarize the result. Claude leaves the loop by a clean review,
-by stopping to ask the user (the ask-user marker), or by a block cap after a few
-rounds (by which point the round-3 escalation has told Claude to ask the user).
+`review-stop-hook.sh` is a Claude Code Stop hook. When Claude tries to finish a
+turn with uncommitted code changes (tracked or new) in a Web XP project, it runs
+this loop on them. It uses the same rules as the staged-drafts loop for what
+reaches the user and for the round limit. It allows the stop in three cases:
+
+- Codex returns no findings.
+- Claude created the ask-user marker, at least one open finding is a user
+  decision, and no open finding is one Claude can fix. The user sees the open
+  findings, labeled with their kinds.
+- The change reached three counted rounds. A review that did not complete also
+  counts, so a broken reviewer does not trap the turn. The user sees the open
+  findings, labeled with their kinds. A later turn on the same change ends the
+  same way.
+
+Before every handoff the hook runs Codex on the code as it is now, and shows
+only the findings of that run. A finding Claude fixed after an earlier run is
+not shown.
+
+In every other case it blocks the stop and gives Claude the findings with
+Codex's proposed fixes. The count is kept until the change comes back clean or
+is committed or discarded; a new turn or a user message does not reset it. When
+every changed file has the
+content of a draft the staged-drafts loop reviewed, the hook allows the stop
+with no second review.
 On any error it cannot resolve — missing tools, an unbuildable change, state it
 cannot persist — it stays silent and allows the stop rather than trap the turn.
 Register it in `~/.claude/settings.json`:

@@ -212,11 +212,36 @@ resume_review_loop() {
   fi
 }
 
+# Add a line to the project's .gitignore unless it is already there.
+#   $1 the line
+add_ignore_line() {
+  local line="$1" ignore_file=".gitignore"
+  if [ -f "$ignore_file" ] && grep -qxF "$line" "$ignore_file"; then
+    return 0
+  fi
+  # Start on a new line when the file does not end with one.
+  if [ -s "$ignore_file" ] && [ -n "$(tail -c 1 "$ignore_file")" ]; then
+    printf '\n' >> "$ignore_file"
+  fi
+  printf '%s\n' "$line" >> "$ignore_file"
+  echo "added $line to $ignore_file"
+}
+
+# Keep the review's working files out of git. The review hook saves drafts and
+# review records in .web-xp-drafts/ in each worktree, and Claude writes its
+# responses to findings in .web-xp-review-responses.md at the worktree root.
+# git worktree remove deletes ignored files with the worktree.
+ignore_review_files() {
+  add_ignore_line ".web-xp-drafts/"
+  add_ignore_line ".web-xp-review-responses.md"
+}
+
 # Report the Review Workflow Loop status for this project after a contract write.
 if [ "$preview" -eq 0 ]; then
   case "$mode" in
     all|claude|codex)
       resume_review_loop
+      ignore_review_files
       # Capability: the loop needs codex, jq, and the installed standard.
       rl_missing=""
       command -v codex >/dev/null 2>&1 || rl_missing="codex"

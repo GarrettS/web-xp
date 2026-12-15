@@ -122,7 +122,7 @@ verdict() {
 # Run one round with a deferral in the responses and the given verdict.
 defer_round() {
   printf 'const b = 2;\n' >> "$TMP/p/a.js"
-  printf 'Deferral.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  printf 'Deferral.\n' > "$TMP/p/.web-xp-review-responses.md"
   run_loop DEFERRALS="$1"
 }
 
@@ -300,7 +300,7 @@ AT_ISSUE='[{"id":"D1","file":"a.css","construct":".card","scope_approved":true,"
   make_repo "$TMP/p"
   make_codex_stub
   printf 'const b = 2;\n' >> "$TMP/p/a.js"
-  printf 'Deferred.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  printf 'Deferred.\n' > "$TMP/p/.web-xp-review-responses.md"
   run_loop
   [ "$status" -eq 0 ]
   [ "$(grep -c 'network_access=true' "$TMP/prompt.args")" -eq 1 ]
@@ -313,7 +313,7 @@ AT_ISSUE='[{"id":"D1","file":"a.css","construct":".card","scope_approved":true,"
   make_repo "$TMP/p"
   make_codex_stub
   printf 'const b = 2;\n' >> "$TMP/p/a.js"
-  printf 'Deferred.\n' > "$TMP/p/.git/.web-xp-review-responses.md"
+  printf 'Deferred.\n' > "$TMP/p/.web-xp-review-responses.md"
   run_loop DEFERRALS='[{"file":"a.js","verdict":"accept"}]'
   [ "$status" -eq 3 ]
   assert_output_matches "did not return valid verdicts"
@@ -368,7 +368,9 @@ AT_ISSUE='[{"id":"D1","file":"a.css","construct":".card","scope_approved":true,"
   run env HOME="$TMP/home" WEB_XP_MANIFEST_PATH="$TMP/manifest.txt" bash "$INSTALL"
   [ "$status" -eq 0 ]
   s="$TMP/home/.claude/settings.json"
-  [ "$(jq '.permissions.deny | length' "$s")" -eq 3 ]
+  [ "$(jq '.permissions.deny | length' "$s")" -eq 5 ]
+  jq -e '.permissions.deny | index("Edit(**/.web-xp-drafts/**)") and index("Write(**/.web-xp-drafts/**)")' "$s"
+  jq -e '.permissions.allow == ["Edit(**/.web-xp-review-responses.md)", "Write(**/.web-xp-review-responses.md)"]' "$s"
   jq -e '.permissions.deny | index("Bash(rm -rf *)") and index("Edit(~/.web-xp/state/**)") and index("Bash(*web-xp-approve-exclusions*)")' "$s"
   [ "$(jq '.autoMode.soft_deny | length' "$s")" -eq 3 ]
   jq -e '.autoMode.soft_deny | index("$defaults") == 0 and index("my rule") == 1' "$s"
@@ -395,5 +397,5 @@ AT_ISSUE='[{"id":"D1","file":"a.css","construct":".card","scope_approved":true,"
   [ "$status" -eq 0 ]
   [ ! -e "$TMP/home/.web-xp" ]
   s="$TMP/home/.claude/settings.json"
-  jq -e '.permissions.deny == ["Bash(rm -rf *)"] and .autoMode.soft_deny == ["$defaults"]' "$s"
+  jq -e '.permissions.deny == ["Bash(rm -rf *)"] and .autoMode.soft_deny == ["$defaults"] and .permissions.allow == null' "$s"
 }
