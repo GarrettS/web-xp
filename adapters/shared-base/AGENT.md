@@ -16,17 +16,24 @@ Apply the standard to the new code you write for the user's request. Do not refa
 
 ## Review Workflow Loop
 
-Run the loop when it is enabled (`review-loop` is not `off` in the project overlay) and the `codex` CLI is available. Codex reviews your work before you present it to the user. The loop runs on uncommitted work; a commit does not trigger it, and the Stop hook runs the same review at turn end.
+Run the loop when it is enabled (`review-loop` is not `off` in the project overlay) and the `codex` CLI is available. Codex reviews each change before the user sees it: a hook stages each Write or Edit to app code as a draft, Codex reviews the staged drafts together, and you apply them when the loop ends.
 
-1. Run `bash ~/.web-xp/tools/code-loop.sh` to hand your uncommitted changes (`git diff HEAD`) to Codex.
-2. For each finding Codex returns:
-   - **If you agree** — fix it. The user approves the change through their normal approval flow.
-   - **Else if you think it is wrong, or need to know how it is triggered** — write your reasoning to the review-responses file named in the loop's output; Codex reconsiders next round.
-   - **Else** (its answer depends on the use-case or product intent) — do not decide alone: describe how it could happen by accident, stop and ask the user, record the decision in `prd/review-exclusions.md`, and ask the user to run `~/.web-xp/bin/web-xp-approve-exclusions` in their own terminal. Never approve exclusions yourself; never record a deferral, an issue, or a decision that does not exist.
-3. Re-run the loop; while it still returns findings, repeat the handling above.
-4. When it returns none, check your confidence:
+1. Send the Write or Edit calls for every file of the change. The hook saves each one as a draft in `.web-xp-drafts/` and blocks the call with a message that it is staged. A staged call is the normal first step, not a failure.
+2. Run `bash ~/.web-xp/tools/code-loop.sh --drafts` to hand the staged drafts, with your uncommitted changes, to Codex. It first runs `pre-commit-check` on the drafts. If that reports problems, Codex does not run: fix what it reports and run the loop again.
+3. Each finding comes with Codex's proposed fix. For each finding:
+   - **If Codex marked it as a user decision** (its answer depends on the use-case or product intent) — do not decide alone. When every open finding is a user decision, a dispute Codex could not refute, or a trade-off, create the ask-user marker the loop names and re-run; the loop ends and the user sees the findings. Record the user's decision in `prd/review-exclusions.md`, and ask the user to run `~/.web-xp/bin/web-xp-approve-exclusions` in their own terminal. Never approve exclusions yourself; never record a deferral, an issue, or a decision that does not exist.
+   - **Else if you can show it is wrong** — write a concrete reason to the review-responses file named in the loop's output: a quote from the standard, or a concrete case. Codex checks it next round.
+   - **Else if you object to the proposed fix because of its cost** — first look for a cheaper fix that meets the rule, and apply it if there is one. If there is none, write the cost to the review-responses file as facts Codex can check: added files, network requests, bytes, or other code the fix changes. Codex checks the facts, then proposes a cheaper fix, drops the finding, or keeps it as a trade-off.
+   - **Else** — fix it: send a new Write or Edit for that file. The hook applies it to the staged draft. A finding you can fix never goes to the user before the round limit.
+
+   A reason that is not a quote from the standard, a concrete case, or a checkable cost does not count.
+4. Re-run the loop. It ends when Codex returns no findings, when the ask-user marker is used for a user decision, or at the round limit: three counted rounds per change. A round counts only when a finding from the previous round comes back. A user message or a new turn does not reset the count. Every ending comes after a Codex run on the drafts as they are now. On every ending but no findings, the change is recorded as not reviewed clean, and the user sees each open finding labeled user decision, dispute Codex could not refute, trade-off, or not fixed by Claude.
+5. When the loop ends, apply each draft: one Edit against the file on disk for an existing file, or one Write for a new file, whose result equals the draft. The user sees each call in the normal permission prompt, with any open findings.
+6. Check your confidence:
    - **If you are confident the result meets the requirement** — present it.
    - **Else** (ambiguous requirement, contested finding, or a fix that may miss the intent) — stop and ask the user instead of presenting it as done.
+
+Do not write app code with Bash; a hook reports a Bash command that changes it. The Stop hook reviews, at turn end, uncommitted changes the loop did not review.
 
 ## Before delivery or commit
 

@@ -181,19 +181,57 @@ unregister_gate_hook() {
 
 unregister_gate_hook
 
-# Remove the exclusions permission rules install.sh added. Keeps every other rule,
+# Remove the staging hook and the Bash hooks.
+DRAFT_HOOK_CMD="bash ${HOME}/.web-xp/tools/review-draft-hook.sh"
+BASH_HOOK_BEFORE_CMD="bash ${HOME}/.web-xp/tools/review-bash-hook.sh before"
+BASH_HOOK_AFTER_CMD="bash ${HOME}/.web-xp/tools/review-bash-hook.sh after"
+
+# Remove one hook command from one hook event, and drop entries left empty.
+#   $1 event, $2 command
+unregister_tool_hook() {
+  local event="$1" cmd="$2" settings="$CLAUDE_SETTINGS" tmp
+  command -v jq >/dev/null 2>&1 || return 0
+  [ -f "$settings" ] || return 0
+  tmp="$(mktemp)"
+  if jq --arg e "$event" --arg c "$cmd" '
+      if (.hooks[$e] | type) == "array" then
+        .hooks[$e] |= ( map(.hooks |= map(select(.command != $c))) | map(select((.hooks | length) > 0)) )
+        | (if (.hooks[$e] | length) == 0 then del(.hooks[$e]) else . end)
+        | (if (.hooks | length) == 0 then del(.hooks) else . end)
+      else . end
+    ' "$settings" > "$tmp"; then
+    mv "$tmp" "$settings"
+  else
+    rm -f "$tmp"
+  fi
+  return 0
+}
+
+unregister_tool_hook PreToolUse "$DRAFT_HOOK_CMD"
+unregister_tool_hook PreToolUse "$BASH_HOOK_BEFORE_CMD"
+unregister_tool_hook PostToolUse "$BASH_HOOK_AFTER_CMD"
+
+# Remove the review permission rules install.sh added. Keeps every other rule,
 # including "$defaults" in the soft-deny list.
 STATE_EDIT_DENY="Edit(~/.web-xp/state/**)"
 APPROVE_BASH_DENY="Bash(*web-xp-approve-exclusions*)"
 APPROVE_SOFT_DENY="Writing, copying, moving, or deleting files in ~/.web-xp/state, or running web-xp-approve-exclusions: only the user approves review exclusions"
+DRAFTS_EDIT_DENY="Edit(**/.web-xp-drafts/**)"
+DRAFTS_WRITE_DENY="Write(**/.web-xp-drafts/**)"
+RESPONSES_EDIT_ALLOW="Edit(**/.web-xp-review-responses.md)"
+RESPONSES_WRITE_ALLOW="Write(**/.web-xp-review-responses.md)"
 
 unregister_permission_rules() {
   local settings="$CLAUDE_SETTINGS" tmp
   command -v jq >/dev/null 2>&1 || return 0
   [ -f "$settings" ] || return 0
   tmp="$(mktemp)"
-  if jq --arg e "$STATE_EDIT_DENY" --arg b "$APPROVE_BASH_DENY" --arg s "$APPROVE_SOFT_DENY" '
-      (if (.permissions.deny | type) == "array" then .permissions.deny |= map(select(. != $e and . != $b)) else . end)
+  if jq --arg e "$STATE_EDIT_DENY" --arg b "$APPROVE_BASH_DENY" --arg s "$APPROVE_SOFT_DENY" \
+      --arg de "$DRAFTS_EDIT_DENY" --arg dw "$DRAFTS_WRITE_DENY" \
+      --arg re "$RESPONSES_EDIT_ALLOW" --arg rw "$RESPONSES_WRITE_ALLOW" '
+      (if (.permissions.deny | type) == "array" then .permissions.deny |= map(select(. != $e and . != $b and . != $de and . != $dw)) else . end)
+      | (if (.permissions.allow | type) == "array" then .permissions.allow |= map(select(. != $re and . != $rw)) else . end)
+      | (if .permissions.allow == [] then del(.permissions.allow) else . end)
       | (if (.autoMode.soft_deny | type) == "array" then .autoMode.soft_deny |= map(select(. != $s)) else . end)
     ' "$settings" > "$tmp"; then
     mv "$tmp" "$settings"

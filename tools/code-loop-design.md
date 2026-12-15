@@ -110,24 +110,53 @@ hash.
 
 ## Flow
 
-1. Claude writes the code for the user's task.
-2. Before presenting, Claude runs `bash ~/.web-xp/tools/code-loop.sh`. Codex
-   reviews the change and returns findings as JSON.
-3. For each finding, Claude does one of:
-   - fixes it — the user approves the change through their normal approval flow;
+1. Claude writes the code for the user's task with Write and Edit calls. A hook
+   (`review-draft-hook.sh`) saves each call to an in-scope file as a draft in
+   `.web-xp-drafts/staged/` and blocks it before the permission prompt, so the
+   user sees no code Codex has not reviewed.
+2. Claude runs `bash ~/.web-xp/tools/code-loop.sh --drafts`. It first runs
+   `pre-commit-check` on the drafts. While that reports a problem, Codex does
+   not run, and Claude fixes what it reports. Then Codex reviews all staged
+   drafts in one run and returns findings as JSON.
+3. Each finding states the fix Codex proposes. For each finding, Claude does
+   one of:
+   - fixes it, with a Write or Edit that updates the draft;
    - defers it, when fixing it properly would change more than the touched
      construct — propagate into other constructs, or need a larger refactor:
      does not force it into this change, records it in the review-responses file
      so the loop stops raising it, and files it as a separate issue, or splits a
      whole propagating tier into its own commit or branch;
-   - disputes it, or asks how it is triggered — writes the reasoning to the
-     review-responses file; Codex reconsiders next round;
-   - if the answer depends on the use-case or product intent — describes how the
-     problem could happen by accident, stops, and asks the user; the decision is
-     recorded in `prd/review-exclusions.md`, and the user approves it with
+   - disputes it with a concrete reason — a quote from the standard, or a
+     concrete case — in the review-responses file; Codex checks it next round;
+   - objects to the proposed fix because of its cost: first looks for a cheaper
+     fix that meets the rule and applies it if there is one; otherwise states
+     the cost as facts Codex can check (added files, network requests, bytes,
+     or other code the fix changes). Codex checks the facts, then proposes a
+     cheaper fix, drops the finding, or keeps it as a trade-off;
+   - if Codex marked it as a user decision (its answer depends on the use-case
+     or product intent) — stops and asks the user with the ask-user marker,
+     once no open finding is one Claude can fix; the decision is recorded in
+     `prd/review-exclusions.md`, and the user approves it with
      `web-xp-approve-exclusions`.
-4. Re-runs the loop and repeats the handling until Codex returns no findings.
-5. Presents only when Codex is clean and Claude is confident the work meets the
+
+   A reason that is not a quote from the standard, a concrete case, or a
+   checkable cost does not count.
+4. Claude re-runs the loop. A finding reaches the user only as a user decision,
+   a dispute Codex could not refute, a trade-off (Codex confirmed the cost
+   facts, no cheaper fix meets the rule, and Codex keeps the finding), or a
+   finding not fixed by Claude at the round limit. The loop ends when Codex
+   returns no findings, when the ask-user marker is used for a user decision,
+   or at the round limit: three counted rounds per change. A round counts only
+   when a finding from the previous round comes back. A user message or a new
+   turn does not reset the count. Every ending follows a Codex run on the code
+   as it is then, so the findings the user sees come from a review of the code
+   at handoff.
+5. Claude applies the drafts: it repeats each Write or Edit, and the hook lets a
+   call whose result equals a reviewed draft reach the user's permission
+   prompt. When the loop ended with findings, the prompt comes with those
+   findings, each labeled with its kind, and the change is recorded as not
+   reviewed clean.
+6. Presents only when Codex is clean and Claude is confident the work meets the
    requirement. Otherwise stops and asks the user.
 
 ### What "present" means
@@ -137,36 +166,55 @@ end of the turn. It is not commit and not deploy. The user decides what to do
 with the result, including whether to commit it. Committing a presented task is
 what settles it and sets the baseline for the next task's review.
 
-The review happens before presenting: the handoff to Codex comes before the
-result is presented.
+The review happens before the user sees the code: in the permission prompt for
+each Write or Edit, and at the end of the turn.
 
 ## Enforcement
 
+Three hooks enforce the loop.
+
+The staging hook (`review-draft-hook.sh`) runs before every Write, Edit,
+MultiEdit and NotebookEdit call. It blocks each call to an in-scope file until
+the loop has reviewed the result. It is registered with `onFailure: block`, so
+a hook that fails or times out blocks the call.
+
+The Bash check (`review-bash-hook.sh`) runs before and after each Bash command.
+When a command changes uncommitted in-scope code, it tells Claude and the user
+that Codex has not reviewed that code.
+
 A Claude Code Stop hook (`review-stop-hook.sh`) enforces the loop at turn-end.
-It runs no review itself; it is a gate. When Claude tries to end a turn with
-uncommitted code changes — tracked or new — in a Web XP project, the hook checks
-whether Codex has given those exact changes a clean review (recorded by
-`code-loop.sh` in the git directory). If not, it blocks the stop and tells
-Claude to run the loop and report the result in the conversation.
+When Claude tries to end a turn with uncommitted code changes — tracked or new —
+in a Web XP project, the hook runs Codex on them, unless every changed file
+equals a draft the staged-drafts loop reviewed. If Codex has findings, it
+blocks the stop and gives Claude the findings with Codex's proposed fixes. It
+uses the same rules as the drafts loop for what reaches the user and for the
+round limit.
 
-Claude leaves the loop three ways:
+The Stop hook allows the stop in three cases:
 
-- a clean Codex review of the current changes (the hook allows the stop);
-- the ask-user marker — Claude is deferring a use-case decision to the user, so
-  the hook lets the turn end;
-- a block cap after a few rounds — an unfixable or contested finding cannot trap
-  the turn; the hook tells Claude to ask the user and allows the stop.
+- a clean Codex review of the current changes;
+- the ask-user marker, when an open finding is a user decision and no open
+  finding is one Claude can fix;
+- the round limit of three counted rounds on one change. A review that did not
+  complete also counts, so a broken reviewer cannot trap the turn. The count is
+  kept until the change is clean, committed or discarded; a new turn or a user
+  message does not reset it.
 
-The hook stays silent (allows the stop) outside a Web XP project, when
-`codex`/`jq` are missing, or when `review-loop: off` is set in the project
-overlay.
+When the stop is allowed with findings open, the user sees each one in Codex's
+words, labeled user decision, dispute Codex could not refute, trade-off, or not
+fixed by Claude. The hook runs Codex on the code as it is before every handoff,
+so it never shows a finding from an earlier version.
+
+The hooks stay silent outside a Web XP project, when `codex`/`jq` are missing,
+or when `review-loop: off` is set in the project overlay.
 
 ## Discussion channels
 
 Findings are not only fixed or silently dropped. The exchange with the reviewer,
 and with the user, runs inside the loop:
 
-- **Review-responses file** (in the git directory): Claude's disputes and
+- **Review-responses file** (`.web-xp-review-responses.md` at the worktree
+  root): Claude's disputes and
   requests to explain a trigger. Fed to Codex the next round, so a dispute is
   answered in the loop, not through a side channel.
 - **Exclusions ledger** (`prd/review-exclusions.md`): the user's settled
@@ -195,8 +243,10 @@ The loop ends one of two ways:
 
 ## What the design guarantees
 
-- Nothing is presented without a clean Codex review of it. The Stop hook gates
-  the turn on the review, not on Claude's own judgment that the code is fine.
+- The user does not see a draft before the review loop for it has ended. A
+  draft that did not come back clean is shown with its open findings.
+- Nothing is presented without a Codex review of it. The hooks gate on the
+  review, not on Claude's own judgment that the code is fine.
 - No use-case question is settled by an agent alone. A finding whose answer
   depends on product intent goes to the user, with the accidental-trigger
   scenario described, and the decision is recorded.

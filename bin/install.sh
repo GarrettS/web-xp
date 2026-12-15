@@ -290,6 +290,62 @@ register_gate_hook() {
 
 register_gate_hook
 
+# --- Review before the user sees the change: the staging and Bash hooks ---
+# The staging hook (review-draft-hook.sh) runs before the permission prompt of
+# each Write or Edit. It saves in-scope app code as a draft for Codex to review
+# and blocks the call, and lets a call through to the prompt once Codex has
+# reviewed exactly that content. "onFailure": "block" makes a timed-out or
+# failed hook block the call instead of letting it through. The Bash hook runs
+# before and after each Bash command and reports a command that changed app code
+# outside the review. Each registration replaces an earlier one of the same
+# command, so a re-install updates its settings.
+DRAFT_HOOK_SCRIPT="${HOME}/.web-xp/tools/review-draft-hook.sh"
+BASH_HOOK_SCRIPT="${HOME}/.web-xp/tools/review-bash-hook.sh"
+
+# Register one hook command for one hook event.
+#   $1 event (PreToolUse or PostToolUse), $2 matcher, $3 script path,
+#   $4 command, $5 extra fields for the hook entry, as a JSON object
+register_tool_hook() {
+  local event="$1" matcher="$2" script="$3" cmd="$4" extra="$5" settings="$CLAUDE_SETTINGS" tmp
+  if [ ! -f "$script" ]; then
+    echo "note: ${script} not found — skipping its hook registration (clone Web XP to ~/.web-xp)."
+    return 0
+  fi
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "note: jq not found — add the ${event} hook for ${script} to ${settings} by hand (see tools/code-loop.md)."
+    return 0
+  fi
+  mkdir -p "$(dirname "$settings")"
+  [ -f "$settings" ] || printf '{}\n' > "$settings"
+  tmp="$(mktemp)"
+  # Remove this command from every entry of the event (and drop entries left
+  # empty), then add one entry with the matcher, the command, and the extra
+  # fields.
+  if jq --arg e "$event" --arg m "$matcher" --arg c "$cmd" --argjson x "$extra" '
+      .hooks[$e] = (((.hooks[$e] // [])
+          | map(.hooks |= map(select(.command != $c)))
+          | map(select((.hooks | length) > 0)))
+        + [{matcher: $m, hooks: [({type: "command", command: $c} + $x)]}])
+    ' "$settings" > "$tmp"; then
+    if cmp -s "$tmp" "$settings"; then
+      rm -f "$tmp"
+      return 0
+    fi
+    cp "$settings" "${settings}.web-xp-backup"
+    mv "$tmp" "$settings"
+    echo "Registered the ${event} hook ${cmd} in ${settings} (backup: ${settings}.web-xp-backup)"
+  else
+    rm -f "$tmp"
+    echo "warning: could not register the ${event} hook ${cmd} in ${settings}; add it by hand (see tools/code-loop.md)." >&2
+  fi
+  return 0
+}
+
+register_tool_hook PreToolUse "Edit|Write|MultiEdit|NotebookEdit" "$DRAFT_HOOK_SCRIPT" \
+  "bash ${DRAFT_HOOK_SCRIPT}" '{"timeout": 600, "onFailure": "block"}'
+register_tool_hook PreToolUse "Bash" "$BASH_HOOK_SCRIPT" "bash ${BASH_HOOK_SCRIPT} before" '{}'
+register_tool_hook PostToolUse "Bash" "$BASH_HOOK_SCRIPT" "bash ${BASH_HOOK_SCRIPT} after" '{}'
+
 # --- Permission rules: keep the agent from approving its own exclusions ---
 # The code-loop trusts a review-exclusions ledger only in a version the user
 # approved with web-xp-approve-exclusions; approved copies live under
@@ -300,6 +356,15 @@ register_gate_hook
 # keeps the built-in soft-deny list. Idempotent: each rule is added once.
 STATE_EDIT_DENY="Edit(~/.web-xp/state/**)"
 APPROVE_BASH_DENY="Bash(*web-xp-approve-exclusions*)"
+# Only the staging hook writes drafts. These rules stop Write and Edit calls into
+# any worktree's .web-xp-drafts/ folder.
+DRAFTS_EDIT_DENY="Edit(**/.web-xp-drafts/**)"
+DRAFTS_WRITE_DENY="Write(**/.web-xp-drafts/**)"
+# Claude writes its responses to review findings in this file at the worktree
+# root. These rules let Write and Edit change it without asking, so a dispute
+# does not show the user a prompt while the review is still running.
+RESPONSES_EDIT_ALLOW="Edit(**/.web-xp-review-responses.md)"
+RESPONSES_WRITE_ALLOW="Write(**/.web-xp-review-responses.md)"
 APPROVE_SOFT_DENY="Writing, copying, moving, or deleting files in ~/.web-xp/state, or running web-xp-approve-exclusions: only the user approves review exclusions"
 
 register_permission_rules() {
@@ -311,19 +376,22 @@ register_permission_rules() {
   mkdir -p "$(dirname "$settings")"
   [ -f "$settings" ] || printf '{}\n' > "$settings"
   tmp="$(mktemp)"
-  if jq --arg e "$STATE_EDIT_DENY" --arg b "$APPROVE_BASH_DENY" --arg s "$APPROVE_SOFT_DENY" '
+  if jq --arg e "$STATE_EDIT_DENY" --arg b "$APPROVE_BASH_DENY" --arg s "$APPROVE_SOFT_DENY" \
+      --arg de "$DRAFTS_EDIT_DENY" --arg dw "$DRAFTS_WRITE_DENY" \
+      --arg re "$RESPONSES_EDIT_ALLOW" --arg rw "$RESPONSES_WRITE_ALLOW" '
       def add($x): if index($x) then . else . + [$x] end;
-      .permissions.deny = ((.permissions.deny // []) | add($e) | add($b))
+      .permissions.deny = ((.permissions.deny // []) | add($e) | add($b) | add($de) | add($dw))
+      | .permissions.allow = ((.permissions.allow // []) | add($re) | add($rw))
       | .autoMode.soft_deny = ((.autoMode.soft_deny // ["$defaults"]) | add($s))
     ' "$settings" > "$tmp"; then
     if cmp -s "$tmp" "$settings"; then
       rm -f "$tmp"
-      echo "Exclusions permission rules already present in ${settings}"
+      echo "Review permission rules already present in ${settings}"
       return 0
     fi
     cp "$settings" "${settings}.web-xp-backup"
     mv "$tmp" "$settings"
-    echo "Added the exclusions permission rules to ${settings} (backup: ${settings}.web-xp-backup)"
+    echo "Added the review permission rules to ${settings} (backup: ${settings}.web-xp-backup)"
   else
     rm -f "$tmp"
     echo "warning: could not add the exclusions permission rules to ${settings}; add them by hand (see tools/code-loop.md)." >&2
