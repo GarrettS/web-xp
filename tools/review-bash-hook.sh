@@ -19,6 +19,9 @@
 #
 # A command that only moves or renames files, or commits them, writes no code:
 # the same file contents exist before and after. Nothing is reported or recorded.
+# App code moved to a path the review does not look at, such as a test folder,
+# is a move too. A file moved from such a path into app code is reported,
+# because Codex has not reviewed it.
 #
 # git checkout and git merge move HEAD and the files together, so the change
 # against HEAD stays the same and nothing is reported.
@@ -81,39 +84,64 @@ is_review_command() {
   return 1
 }
 
+# Read NUL-delimited paths and print one sorted line per file: the hash of its
+# content on disk ("deleted" when it is gone), a tab, and its path. One git
+# process hashes all the files, because this runs around every Bash command. A
+# path that contains a newline cannot go through that process and is hashed alone.
+#   $1 worktree
+hash_files() {
+  local path
+  local present=()
+  {
+    while IFS= read -r -d '' path; do
+      if [ ! -f "$1/$path" ]; then
+        printf 'deleted\t%s\n' "$path"
+      elif [[ "$path" == *$'\n'* ]]; then
+        printf '%s\t%s\n' "$(git -C "$1" hash-object --no-filters "$1/$path" 2>/dev/null)" "$path"
+      else
+        present+=("$path")
+      fi
+    done
+    if [ "${#present[@]}" -gt 0 ]; then
+      paste <(printf '%s\n' "${present[@]}" | (cd "$1" && git hash-object --no-filters --stdin-paths) 2>/dev/null) \
+        <(printf '%s\n' "${present[@]}")
+    fi
+  } | sort
+}
+
 # Write a snapshot of the reviewed change in the worktree to a folder:
 #   hash   the hash of the change as review-diff.sh builds it. It decides
 #          whether the command changed anything.
 #   files  one line per in-scope changed file: the hash of its content on disk
 #          ("deleted" when it is gone), a tab, and its path. It names what
 #          changed.
+#   others the same lines for changed web files that are out of scope (Node
+#          scripts and test code). They show where a moved file went.
 #   head   the commit the change is against.
 #   $1 worktree, $2 folder
 take_snapshot() {
-  local top="$1" out="$2" names path blob
+  local top="$1" out="$2" names path
   ( cd "$top" && bash "$diff_builder" ) > "$out/change.diff" 2>/dev/null || return 1
   git -C "$top" hash-object --no-filters "$out/change.diff" > "$out/hash" 2>/dev/null || return 1
   rm -f "$out/change.diff"
   git -C "$top" rev-parse HEAD > "$out/head" 2>/dev/null || return 1
   names="$out/names"
-  { git -C "$top" diff --no-renames --name-only -z HEAD 2>/dev/null; git -C "$top" ls-files --others --exclude-standard -z 2>/dev/null; } \
-    | ( cd "$top" && bash "$scope_filter" ) > "$names" 2>/dev/null
+  { git -C "$top" diff --no-renames --name-only -z HEAD 2>/dev/null; git -C "$top" ls-files --others --exclude-standard -z 2>/dev/null; } > "$names"
+  ( cd "$top" && bash "$scope_filter" ) < "$names" 2>/dev/null | hash_files "$top" > "$out/files"
   while IFS= read -r -d '' path; do
-    if [ -f "$top/$path" ]; then
-      blob="$(git -C "$top" hash-object --no-filters "$top/$path" 2>/dev/null)"
-    else
-      blob="deleted"
-    fi
-    printf '%s\t%s\n' "$blob" "$path"
-  done < "$names" | sort > "$out/files"
+    case "$path" in
+      .web-xp-drafts/*) ;;
+      *.js|*.mjs|*.ts|*.html|*.css) printf '%s\0' "$path" ;;
+    esac
+  done < "$names" | hash_files "$top" | comm -13 "$out/files" - > "$out/others"
   rm -f "$names"
 }
 
 # The files whose line differs between two snapshots: a file that changed,
 # appeared, or went away. A line in only one of the two lists is such a file.
-#   $1 before folder, $2 after folder
+#   $1 before folder, $2 after folder, $3 list name (files or others)
 changed_files() {
-  sort "$1/files" "$2/files" | uniq -u | cut -f2- | sort -u
+  sort "$1/$3" "$2/$3" | uniq -u | cut -f2- | sort -u
 }
 
 # Print the hash of a file's content at the time of a snapshot. A file the
@@ -127,19 +155,38 @@ content_at() {
       [ "$blob" = "deleted" ] || printf '%s\n' "$blob"
       return 0
     fi
-  done < "$2/files"
+  done < <(cat "$2/files" "$2/others")
   git -C "$1" rev-parse --verify --quiet "$(cat "$2/head"):$3" 2>/dev/null
   return 0
 }
 
-# Succeeds when the changed files hold the same contents before and after, so
-# the command only moved, renamed, or committed them.
-#   $1 worktree, $2 before folder, $3 after folder, $4 changed paths, one a line
-same_contents() {
-  local path before after
-  before="$(while IFS= read -r path; do content_at "$1" "$2" "$path"; done <<< "$4" | sort)"
-  after="$(while IFS= read -r path; do content_at "$1" "$3" "$path"; done <<< "$4" | sort)"
-  [ -n "$before" ] && [ "$before" = "$after" ]
+# Print the content hashes of the listed files at the time of a snapshot, sorted.
+#   $1 worktree, $2 snapshot folder, $3 paths, one a line
+contents_at() {
+  local path
+  while IFS= read -r path; do
+    [ -n "$path" ] && content_at "$1" "$2" "$path"
+  done <<< "$3" | sort
+}
+
+# Succeeds when the command only moved, renamed, or committed app code:
+#   - app code has no content it did not have before, and
+#   - each content that left app code is now in an out-of-scope file that did
+#     not have it before.
+#   $1 worktree, $2 before folder, $3 after folder, $4 changed app-code paths,
+#   one a line
+only_moved() {
+  local before after gained lost others others_gained
+  before="$(contents_at "$1" "$2" "$4")"
+  after="$(contents_at "$1" "$3" "$4")"
+  [ -n "$before" ] || return 1
+  gained="$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | grep .)"
+  [ -z "$gained" ] || return 1
+  lost="$(comm -23 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | grep .)"
+  [ -n "$lost" ] || return 0
+  others="$(comm -13 <(printf '%s\n' "$4") <(changed_files "$2" "$3" others))"
+  others_gained="$(comm -13 <(contents_at "$1" "$2" "$others") <(contents_at "$1" "$3" "$others"))"
+  [ -z "$(comm -23 <(printf '%s\n' "$lost") <(printf '%s\n' "$others_gained"))" ]
 }
 
 # --- read the call ---
@@ -172,8 +219,8 @@ if [ "$mode" = "after" ]; then
     rm -rf "$snapshot_dir"
     exit 0
   fi
-  changed="$(changed_files "$snapshot_dir" "$after_dir")"
-  if same_contents "$top" "$snapshot_dir" "$after_dir" "$changed"; then
+  changed="$(changed_files "$snapshot_dir" "$after_dir" files)"
+  if only_moved "$top" "$snapshot_dir" "$after_dir" "$changed"; then
     rm -rf "$snapshot_dir"
     exit 0
   fi

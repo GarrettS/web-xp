@@ -218,7 +218,9 @@ command changed uncommitted app code outside the review: the hook tells Claude
 to run the review before continuing and tells the user which files changed.
 `git checkout` and `git merge` move HEAD and the files together and leave the
 hash unchanged. A command that only moves, renames, or commits files leaves their
-contents the same and is not reported. A command that is one run of `code-loop.sh` is not checked.
+contents the same and is not reported. That includes moving a Node script, and
+moving app code into a test folder. Moving a file from a test folder into app
+code is reported, because Codex has not reviewed it. A command that is one run of `code-loop.sh` is not checked.
 
 ## Discussion
 

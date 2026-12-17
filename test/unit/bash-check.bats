@@ -113,3 +113,61 @@ bash_hook() {
   bash_hook after toolu_15 "rm js/a.js"
   echo "$output" | jq -e '.decision == "block"' >/dev/null
 }
+
+# Run a command in the repo between the two hook modes.
+#   $1 tool_use_id, $2 command
+checked() {
+  bash_hook before "$1" "$2"
+  ( cd "$P" && eval "$2" )
+  bash_hook after "$1" "$2"
+}
+
+@test "moving a Node script is not reported, with or without an uncommitted change" {
+  mkdir -p "$P/bin" "$P/lib"
+  printf 'const fs = require("fs");\n' > "$P/bin/build.js"
+  git_t -C "$P" add -A
+  git_t -C "$P" commit -qm script
+  checked toolu_20 "mv bin/build.js lib/build.js"
+  [ -z "$output" ]
+  printf 'fs.statSync(".");\n' >> "$P/lib/build.js"
+  git_t -C "$P" add -A
+  git_t -C "$P" commit -qm moved
+  printf 'fs.statSync("..");\n' >> "$P/lib/build.js"
+  checked toolu_21 "git mv lib/build.js bin/build.js"
+  [ -z "$output" ]
+  [ ! -f "$WEB_XP_STATE_DIR/s1.wrote" ]
+}
+
+@test "moving app code into a test folder is not reported" {
+  checked toolu_22 "mkdir test && mv js/a.js test/a.js"
+  [ -z "$output" ]
+  [ ! -f "$WEB_XP_STATE_DIR/s1.wrote" ]
+}
+
+@test "moving a file from a test folder into app code is reported" {
+  mkdir "$P/test"
+  printf 'const t = 1;\n' > "$P/test/t.js"
+  checked toolu_23 "mv test/t.js js/t.js"
+  echo "$output" | jq -e '.decision == "block"' >/dev/null
+  [ -f "$WEB_XP_STATE_DIR/s1.wrote" ]
+}
+
+@test "deleting app code is reported when a test folder already had a copy" {
+  mkdir "$P/test"
+  cp "$P/js/a.js" "$P/test/a.js"
+  checked toolu_24 "rm js/a.js"
+  echo "$output" | jq -e '.decision == "block"' >/dev/null
+}
+
+@test "copying app code, or moving it and changing it, is reported" {
+  checked toolu_25 "cp js/a.js js/copy.js"
+  echo "$output" | jq -e '.decision == "block"' >/dev/null
+  checked toolu_26 "mkdir test && mv css/a.css test/a.css && echo x >> test/a.css"
+  echo "$output" | jq -e '.decision == "block"' >/dev/null
+}
+
+@test "moving a file whose name has spaces is not reported" {
+  printf 'const s = 1;\n' > "$P/js/two words.js"
+  checked toolu_27 "mv 'js/two words.js' 'js/three more words.js'"
+  [ -z "$output" ]
+}
