@@ -2,7 +2,8 @@
 #
 # review-stop-hook.sh — Claude Code Stop hook for the Web XP code review.
 #
-# When Claude tries to finish a turn, this hook RUNS the review itself and judges
+# When Claude tries to finish a turn in which it wrote app code, this hook RUNS
+# the review itself and judges
 # the fresh result. It does not ask Claude to run the review, and it does not read
 # review state in the worktree or its git dir to decide — the agent can write
 # those files, so trusting them lets the agent skip or fake the review. It reads
@@ -11,6 +12,9 @@
 #
 # What it does, in the worktree this session is editing:
 #   1. If the worktree has no uncommitted in-scope code change, allow the stop.
+#      If this turn wrote no app code (review-turn.sh), allow the stop: an
+#      answer to a question is never reviewed, even when code from an earlier
+#      turn is still uncommitted.
 #   2. If this task is marked exempt (a per-task off-switch the maintainer sets,
 #      kept outside the worktree so the agent cannot set it), allow the stop.
 #   3. Otherwise run code-loop.sh (Codex) on the worktree, now, and wait:
@@ -56,6 +60,7 @@ scope_filter="${script_dir}/review-scope.sh"
 loop="${script_dir}/code-loop.sh"
 drafts_lib="${script_dir}/review-drafts.sh"
 findings_lib="${script_dir}/review-findings.sh"
+turn_lib="${script_dir}/review-turn.sh"
 
 # Input arrives as JSON on stdin. The session id names whose worktree record to
 # read.
@@ -116,6 +121,16 @@ trap 'rm -f "$changes_tmp" 2>/dev/null' EXIT
 if [ ! -s "$changes_tmp" ]; then
   rm -f "$blocks_file" "$out_file" 2>/dev/null
   exit 0
+fi
+
+# This turn wrote no app code: allow the stop. The uncommitted change is from an
+# earlier turn or from the user. Claude Code versions that send no prompt_id
+# cannot tell turns apart, so there the change is reviewed.
+prompt="$(printf '%s' "$input" | jq -r '.prompt_id // empty' 2>/dev/null || true)"
+if [ -n "$prompt" ] && [ -f "$turn_lib" ]; then
+  # shellcheck source=review-turn.sh
+  . "$turn_lib"
+  turn_has_write "$session" "$prompt" "$wt" || exit 0
 fi
 
 # Every changed file has the content of a draft the staged-drafts loop reviewed:

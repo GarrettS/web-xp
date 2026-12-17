@@ -73,4 +73,4 @@ For full pattern definitions, read `code-guidelines.md`. For reasoning and examp
 
   Converge with Codex, not the user. Codex is your interim reviewer each round; the user is the final reviewer, who arbitrates only the findings that turn on the use-case or product intent. Do not present intermediate edits to the user for review or narrate each change to them — run the loop to its end, then apply and present.
 
-  Hooks enforce this when installed: the staging hook on Write and Edit, a Bash hook that reports a command that changes app code, and a Stop hook that reviews unreviewed uncommitted changes at turn end. See `~/.web-xp/tools/code-loop.md`.
+  Hooks enforce this when installed: the staging hook on Write and Edit, a Bash hook that reports a command that changes app code, and a Stop hook that reviews unreviewed uncommitted changes at the end of a turn that wrote app code. See `~/.web-xp/tools/code-loop.md`.

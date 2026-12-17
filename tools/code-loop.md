@@ -217,7 +217,8 @@ under the call's `tool_use_id`. After, it compares. A changed hash means the
 command changed uncommitted app code outside the review: the hook tells Claude
 to run the review before continuing and tells the user which files changed.
 `git checkout` and `git merge` move HEAD and the files together and leave the
-hash unchanged. A command that is one run of `code-loop.sh` is not checked.
+hash unchanged. A command that only moves, renames, or commits files leaves their
+contents the same and is not reported. A command that is one run of `code-loop.sh` is not checked.
 
 ## Discussion
 
@@ -343,8 +344,12 @@ The review state of staged drafts is in the same directory, keyed by worktree
 ## Stop hook
 
 `review-stop-hook.sh` is a Claude Code Stop hook. When Claude tries to finish a
-turn with uncommitted code changes (tracked or new) in a Web XP project, it runs
-this loop on them. It uses the same rules as the staged-drafts loop for what
+turn in which it wrote app code, and the code is uncommitted (tracked or new) in
+a Web XP project, it runs this loop on the uncommitted change. A turn that wrote
+no app code ends with no review, even when code from an earlier turn is still
+uncommitted. Moving or renaming files without changing their contents does not
+count as writing code. `review-turn.sh` keeps the record of which turn wrote
+code, by the `prompt_id` Claude Code gives each hook. It uses the same rules as the staged-drafts loop for what
 reaches the user and for the round limit. It allows the stop in three cases:
 
 - Codex returns no findings.

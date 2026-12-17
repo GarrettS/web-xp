@@ -179,13 +179,16 @@ the loop has reviewed the result. It is registered with `onFailure: block`, so
 a hook that fails or times out blocks the call.
 
 The Bash check (`review-bash-hook.sh`) runs before and after each Bash command.
-When a command changes uncommitted in-scope code, it tells Claude and the user
+When a command changes uncommitted in-scope code, other than by moving,
+renaming, or committing files, it tells Claude and the user
 that Codex has not reviewed that code.
 
 A Claude Code Stop hook (`review-stop-hook.sh`) enforces the loop at turn-end.
-When Claude tries to end a turn with uncommitted code changes — tracked or new —
-in a Web XP project, the hook runs Codex on them, unless every changed file
-equals a draft the staged-drafts loop reviewed. If Codex has findings, it
+When Claude tries to end a turn in which it wrote code, and the code is
+uncommitted — tracked or new — in a Web XP project, the hook runs Codex on the
+uncommitted change, unless every changed file equals a draft the staged-drafts
+loop reviewed. A turn that wrote no code, or only moved or renamed files, ends
+with no review. If Codex has findings, it
 blocks the stop and gives Claude the findings with Codex's proposed fixes. It
 uses the same rules as the drafts loop for what reaches the user and for the
 round limit.

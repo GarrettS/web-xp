@@ -11,8 +11,14 @@
 #                          under the call's tool_use_id.
 #   after   (PostToolUse): take the snapshot again and compare. If the change
 #                          is different, tell Claude the command changed app
-#                          code Codex has not reviewed, and tell the user which
-#                          files changed.
+#                          code Codex has not reviewed, tell the user which
+#                          files changed, and record that this turn wrote code
+#                          (review-turn.sh), so the Stop hook reviews it. It
+#                          also runs on PostToolUseFailure, because a command
+#                          can write files and then fail.
+#
+# A command that only moves or renames files, or commits them, writes no code:
+# the same file contents exist before and after. Nothing is reported or recorded.
 #
 # git checkout and git merge move HEAD and the files together, so the change
 # against HEAD stays the same and nothing is reported.
@@ -32,6 +38,10 @@ script_dir="$(cd "${0%/*}" 2>/dev/null && pwd)"
 scope_filter="${script_dir}/review-scope.sh"
 diff_builder="${script_dir}/review-diff.sh"
 loop="${script_dir}/code-loop.sh"
+turn_lib="${script_dir}/review-turn.sh"
+[ -f "$turn_lib" ] || exit 0
+# shellcheck source=review-turn.sh
+. "$turn_lib"
 state_dir="${WEB_XP_STATE_DIR:-$HOME/.web-xp/state}"
 
 # Succeeds when the worktree is a Web XP project with review on: the same checks
@@ -77,14 +87,16 @@ is_review_command() {
 #   files  one line per in-scope changed file: the hash of its content on disk
 #          ("deleted" when it is gone), a tab, and its path. It names what
 #          changed.
+#   head   the commit the change is against.
 #   $1 worktree, $2 folder
 take_snapshot() {
   local top="$1" out="$2" names path blob
   ( cd "$top" && bash "$diff_builder" ) > "$out/change.diff" 2>/dev/null || return 1
   git -C "$top" hash-object --no-filters "$out/change.diff" > "$out/hash" 2>/dev/null || return 1
   rm -f "$out/change.diff"
+  git -C "$top" rev-parse HEAD > "$out/head" 2>/dev/null || return 1
   names="$out/names"
-  { git -C "$top" diff --name-only -z HEAD 2>/dev/null; git -C "$top" ls-files --others --exclude-standard -z 2>/dev/null; } \
+  { git -C "$top" diff --no-renames --name-only -z HEAD 2>/dev/null; git -C "$top" ls-files --others --exclude-standard -z 2>/dev/null; } \
     | ( cd "$top" && bash "$scope_filter" ) > "$names" 2>/dev/null
   while IFS= read -r -d '' path; do
     if [ -f "$top/$path" ]; then
@@ -102,6 +114,32 @@ take_snapshot() {
 #   $1 before folder, $2 after folder
 changed_files() {
   sort "$1/files" "$2/files" | uniq -u | cut -f2- | sort -u
+}
+
+# Print the hash of a file's content at the time of a snapshot. A file the
+# snapshot does not list had no uncommitted change, so it had its committed
+# content. Print nothing when the file did not exist.
+#   $1 worktree, $2 snapshot folder, $3 path
+content_at() {
+  local blob path
+  while IFS=$'\t' read -r blob path; do
+    if [ "$path" = "$3" ]; then
+      [ "$blob" = "deleted" ] || printf '%s\n' "$blob"
+      return 0
+    fi
+  done < "$2/files"
+  git -C "$1" rev-parse --verify --quiet "$(cat "$2/head"):$3" 2>/dev/null
+  return 0
+}
+
+# Succeeds when the changed files hold the same contents before and after, so
+# the command only moved, renamed, or committed them.
+#   $1 worktree, $2 before folder, $3 after folder, $4 changed paths, one a line
+same_contents() {
+  local path before after
+  before="$(while IFS= read -r path; do content_at "$1" "$2" "$path"; done <<< "$4" | sort)"
+  after="$(while IFS= read -r path; do content_at "$1" "$3" "$path"; done <<< "$4" | sort)"
+  [ -n "$before" ] && [ "$before" = "$after" ]
 }
 
 # --- read the call ---
@@ -134,8 +172,17 @@ if [ "$mode" = "after" ]; then
     rm -rf "$snapshot_dir"
     exit 0
   fi
-  files="$(changed_files "$snapshot_dir" "$after_dir" | sed 's/^/  - /')"
+  changed="$(changed_files "$snapshot_dir" "$after_dir")"
+  if same_contents "$top" "$snapshot_dir" "$after_dir" "$changed"; then
+    rm -rf "$snapshot_dir"
+    exit 0
+  fi
   rm -rf "$snapshot_dir"
+  turn_record_write \
+    "$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null)" \
+    "$(printf '%s' "$input" | jq -r '.prompt_id // empty' 2>/dev/null)" \
+    "$top"
+  files="$(printf '%s\n' "$changed" | sed 's/^/  - /')"
   reason="Web XP: this Bash command changed uncommitted app code in ${top}, and Codex has not reviewed that change. Changed files:
 ${files}
 Have Codex review it before you continue:
