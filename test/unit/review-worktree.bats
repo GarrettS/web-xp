@@ -249,3 +249,49 @@ STUB
   run jq -r '.hooks.PostToolUse[0].matcher' "$TMP_HOME/.claude/settings.json"
   [ "$output" = "Edit|Write|MultiEdit|NotebookEdit" ]
 }
+
+# --- only a turn that wrote app code is reviewed ---
+
+# Run the Stop hook for session s1 and one turn.
+#   $1 prompt id
+stop_turn() {
+  run env HOME="$HOME_DIR" PATH="$BIN:$PATH" WEB_XP_STATE_DIR="$STATE" \
+    bash "$STOP_HOOK" <<< '{"session_id":"s1","prompt_id":"'"$1"'"}'
+}
+
+@test "a turn that wrote app code is reviewed; a later turn that wrote none is not" {
+  make_repo "$TMP/proj"
+  printf 'const b = 2;\n' >> "$TMP/proj/a.js"
+  touch_hook '{"session_id":"s1","prompt_id":"p1","tool_name":"Edit","tool_input":{"file_path":"'"$TMP/proj/a.js"'"}}'
+  stop_turn p1
+  echo "$output" | jq -e '.decision == "block"' >/dev/null
+  # Claude tries to end the same turn again: still reviewed.
+  stop_turn p1
+  echo "$output" | jq -e '.decision == "block"' >/dev/null
+  # The user's next message is a question. The change is still uncommitted.
+  stop_turn p2
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  # Another edit in the same worktree: that turn is reviewed.
+  touch_hook '{"session_id":"s1","prompt_id":"p3","tool_name":"Edit","tool_input":{"file_path":"'"$TMP/proj/a.js"'"}}'
+  stop_turn p3
+  echo "$output" | jq -e '.decision == "block"' >/dev/null
+}
+
+@test "a turn that edited only a document is not reviewed" {
+  make_repo "$TMP/proj"
+  printf 'const b = 2;\n' >> "$TMP/proj/a.js"
+  touch_hook '{"session_id":"s1","prompt_id":"p1","tool_name":"Edit","tool_input":{"file_path":"'"$TMP/proj/CLAUDE.md"'"}}'
+  [ "$(cat "$STATE/s1.wt")" = "$TMP/proj" ]
+  stop_turn p1
+  [ -z "$output" ]
+}
+
+@test "one turn that writes code in two worktrees has a record for each" {
+  make_repo "$TMP/main"
+  git -C "$TMP/main" worktree add -q -b feat "$TMP/feat"
+  touch_hook '{"session_id":"s1","prompt_id":"p1","tool_name":"Edit","tool_input":{"file_path":"'"$TMP/main/a.js"'"}}'
+  touch_hook '{"session_id":"s1","prompt_id":"p1","tool_name":"Edit","tool_input":{"file_path":"'"$TMP/feat/a.js"'"}}'
+  grep -Fxq "p1 $TMP/main" "$STATE/s1.wrote"
+  grep -Fxq "p1 $TMP/feat" "$STATE/s1.wrote"
+}

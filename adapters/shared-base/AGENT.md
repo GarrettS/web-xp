@@ -33,7 +33,7 @@ Run the loop when it is enabled (`review-loop` is not `off` in the project overl
    - **If you are confident the result meets the requirement** — present it.
    - **Else** (ambiguous requirement, contested finding, or a fix that may miss the intent) — stop and ask the user instead of presenting it as done.
 
-Do not write app code with Bash; a hook reports a Bash command that changes it. The Stop hook reviews, at turn end, uncommitted changes the loop did not review.
+Do not write app code with Bash; a hook reports a Bash command that changes it. At the end of a turn that wrote app code, the Stop hook reviews uncommitted changes the loop did not review.
 
 ## Before delivery or commit
 

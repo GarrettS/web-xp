@@ -210,6 +210,7 @@ unregister_tool_hook() {
 unregister_tool_hook PreToolUse "$DRAFT_HOOK_CMD"
 unregister_tool_hook PreToolUse "$BASH_HOOK_BEFORE_CMD"
 unregister_tool_hook PostToolUse "$BASH_HOOK_AFTER_CMD"
+unregister_tool_hook PostToolUseFailure "$BASH_HOOK_AFTER_CMD"
 
 # Remove the review permission rules install.sh added. Keeps every other rule,
 # including "$defaults" in the soft-deny list.

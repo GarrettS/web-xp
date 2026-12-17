@@ -36,6 +36,7 @@ load 'drafts_helper'
   cmd="bash $HOME/.web-xp/tools/review-bash-hook.sh"
   jq -e --arg c "$cmd before" '[.hooks.PreToolUse[] | select(.matcher == "Bash" and .hooks[0].command == $c)] | length == 1' "$s"
   jq -e --arg c "$cmd after" '[.hooks.PostToolUse[] | select(.matcher == "Bash" and .hooks[0].command == $c)] | length == 1' "$s"
+  jq -e --arg c "$cmd after" '[.hooks.PostToolUseFailure[] | select(.matcher == "Bash" and .hooks[0].command == $c)] | length == 1' "$s"
 }
 
 @test "uninstall removes the staging and Bash hooks" {

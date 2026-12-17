@@ -12,10 +12,20 @@
 # in the worktree's own git dir. This file only answers "where is session X
 # editing right now", which the Stop hook needs to pick the right worktree.
 #
+# When the edited file is app code (review-scope.sh), it also records that this
+# turn wrote code (review-turn.sh). The Stop hook reviews only such a turn.
+#
 # Fail-safe: on any missing field or error it records nothing and exits 0. It
 # never blocks a tool.
 #
 set -uo pipefail
+
+script_dir="$(cd "${0%/*}" 2>/dev/null && pwd)"
+scope_filter="${script_dir}/review-scope.sh"
+turn_lib="${script_dir}/review-turn.sh"
+[ -f "$turn_lib" ] || exit 0
+# shellcheck source=review-turn.sh
+. "$turn_lib"
 
 # jq parses the hook input; without it there is nothing to do.
 command -v jq >/dev/null 2>&1 || exit 0
@@ -24,6 +34,7 @@ input="$(cat 2>/dev/null || true)"
 [ -n "$input" ] || exit 0
 
 session="$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null || true)"
+prompt="$(printf '%s' "$input" | jq -r '.prompt_id // empty' 2>/dev/null || true)"
 tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null || true)"
 file="$(printf '%s' "$input" | jq -r '.tool_input.file_path // .tool_input.notebook_path // empty' 2>/dev/null || true)"
 
@@ -40,26 +51,32 @@ state_dir="${WEB_XP_STATE_DIR:-$HOME/.web-xp/state}"
 record="${state_dir}/${session}.wt"
 
 # Fast path, so the common edit stays cheap. If the edited file is already under
-# the worktree recorded for this session, the record is current: no git call, no
-# write. Only an edit in a different worktree does the full work below. The
-# quoting keeps the recorded path literal in the pattern; the trailing /* is the
+# the worktree recorded for this session, and this turn already has a recorded
+# write there, both records are current: no git call, no write. The quoting keeps the recorded path literal in the pattern; the trailing /* is the
 # only wildcard.
 prev="$(cat "$record" 2>/dev/null || true)"
 if [ -n "$prev" ]; then
   case "$file" in
-    "$prev"/*) exit 0 ;;
+    "$prev"/*) turn_has_write "$session" "$prompt" "$prev" && exit 0 ;;
   esac
 fi
 
 # The worktree that holds the edited file. dirname first, because the path is a
 # file, not a directory. If it is not inside a git worktree, record nothing.
-dir="$(cd "$(dirname "$file")" 2>/dev/null && pwd)" || exit 0
+# pwd -P resolves symlinks, as git does, so the file's path starts with the root.
+dir="$(cd "$(dirname "$file")" 2>/dev/null && pwd -P)" || exit 0
 wt="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)"
 [ -n "$wt" ] || exit 0
 
 # Per-session record, named by session id so concurrent sessions never share a
 # slot. Rewritten only when the session's worktree changes.
 mkdir -p "$state_dir" 2>/dev/null || exit 0
-printf '%s\n' "$wt" > "$record" 2>/dev/null || true
+[ "$wt" = "$prev" ] || printf '%s\n' "$wt" > "$record" 2>/dev/null || true
+
+# An edit of app code: record the write for this turn.
+rel="${dir}/${file##*/}"
+rel="${rel#"$wt"/}"
+kept="$(printf '%s\0' "$rel" | (cd "$wt" && bash "$scope_filter") 2>/dev/null | tr -d '\0')"
+[ -n "$kept" ] && turn_record_write "$session" "$prompt" "$wt"
 
 exit 0

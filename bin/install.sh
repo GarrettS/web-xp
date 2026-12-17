@@ -345,6 +345,7 @@ register_tool_hook PreToolUse "Edit|Write|MultiEdit|NotebookEdit" "$DRAFT_HOOK_S
   "bash ${DRAFT_HOOK_SCRIPT}" '{"timeout": 600, "onFailure": "block"}'
 register_tool_hook PreToolUse "Bash" "$BASH_HOOK_SCRIPT" "bash ${BASH_HOOK_SCRIPT} before" '{}'
 register_tool_hook PostToolUse "Bash" "$BASH_HOOK_SCRIPT" "bash ${BASH_HOOK_SCRIPT} after" '{}'
+register_tool_hook PostToolUseFailure "Bash" "$BASH_HOOK_SCRIPT" "bash ${BASH_HOOK_SCRIPT} after" '{}'
 
 # --- Permission rules: keep the agent from approving its own exclusions ---
 # The code-loop trusts a review-exclusions ledger only in a version the user
